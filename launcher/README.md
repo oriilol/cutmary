@@ -137,6 +137,18 @@ assets/             app icons, symbolic icons, stylesheet (compiled into a GReso
 - **Arch**. Run `makepkg -si` in `packaging/aur` to build the launcher recipe.
   Install a patched `rosemary` on PATH or select its executable under
   **Settings → Runtime (Rosemary)**.
-- **Flatpak**. Follow the manifest's local build instructions. Put the
-  Cutmary-patched `rosemary` and `xdg-mime` on the host PATH so Cutmary can
-  start Rosemary and register its exported desktop entry. [Flatpak manifest](../packaging/flatpak/org.cutmary.Cutmary.yml)
+- **Flatpak**. The bundle needs the GNOME 50 runtime. Put the Cutmary-patched
+  `rosemary` and `xdg-mime` on the host PATH so Cutmary can start Rosemary
+  and register its exported desktop entry. [Flatpak manifest](../packaging/flatpak/org.cutmary.Cutmary.yml)
+
+To build the Flatpak bundle from the repository root, install Flatpak Builder,
+`org.gnome.Sdk//50` and `org.freedesktop.Sdk.Extension.rust-stable//25.08`.
+
+```sh
+mkdir -p work dist
+nice -n 19 ionice -c 3 flatpak-builder --user --jobs=2 --default-branch=stable \
+  --state-dir=work/flatpak-state --repo=work/flatpak-repo work/flatpak-build \
+  packaging/flatpak/org.cutmary.Cutmary.yml
+flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+  work/flatpak-repo dist/Cutmary-0.1.0-x86_64.flatpak org.cutmary.Cutmary stable
+```

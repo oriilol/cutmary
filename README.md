@@ -17,6 +17,12 @@ Keep the file at a stable path, make it executable and open it. The host needs G
 3. Choose **Launch**. Cutmary clears stale zero-byte draft locks with CapCut closed. Use **Show Logs** to inspect a launch or **Stop** to end the session.
 4. In CapCut, choose **Sign in**. Finish in the browser and allow **Open CapCut** when prompted. Cutmary registers `capcut://` on launch and forwards the link to the running session. The browser may ask you to approve opening the external app.
 
+### Try the Flatpak or Arch package
+
+Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.1.0-x86_64.flatpak`. It uses the GNOME 50 runtime and includes 7-Zip. Put patched `rosemary` and `xdg-mime` on the host PATH before launching CapCut.
+
+Install the Arch package with `sudo pacman -U ./cutmary-git-*.pkg.tar.zst`. Select the patched Rosemary executable in **Settings → Runtime (Rosemary)** or put it on PATH.
+
 ### Build from source
 
 Install Rust 1.92+, the GTK, Libadwaita and GLib build dependencies, and `7zz`. Build Rosemary in the dedicated work directory first.

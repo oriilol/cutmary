@@ -39,6 +39,7 @@ modules:
       - make -C CPP/7zip/Bundles/Alone2 -f makefile.gcc -j${FLATPAK_BUILDER_N_JOBS}
         CFLAGS_WARN_WALL="-Wall -Wextra"
       - install -Dm755 CPP/7zip/Bundles/Alone2/_o/7zz /app/bin/7zz
+      - install -Dm644 DOC/License.txt DOC/copying.txt DOC/unRarLicense.txt -t /app/share/licenses/7zip
     sources:
       - type: archive
         url: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz
@@ -54,6 +55,7 @@ modules:
     build-commands:
       - nice -n 19 ionice -c 3 cargo --offline build -j 2 --release --locked --manifest-path launcher/Cargo.toml
       - install -Dm755 launcher/target/release/cutmary /app/bin/cutmary
+      - install -Dm644 LICENSE /app/share/licenses/cutmary/LICENSE
       - install -Dm644 packaging/org.cutmary.Cutmary.desktop /app/share/applications/org.cutmary.Cutmary.desktop
       - install -Dm644 packaging/org.cutmary.Cutmary.metainfo.xml /app/share/metainfo/org.cutmary.Cutmary.metainfo.xml
       - for size in 16 24 32 48 64 128 256 512; do install -Dm644 launcher/assets/icons/hicolor/${size}x${size}/apps/org.cutmary.Cutmary.png
