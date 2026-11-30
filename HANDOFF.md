@@ -353,4 +353,33 @@ Estado verificado por el usuario: Efectos cargan y se pueden aplicar sin crash; 
 - El menú de clic derecho vuelve a mostrar un fondo gris opaco a pantalla completa en lugar de transparente.
 - Crash (`SIGSEGV`) al abrir/reproducir elementos de la **Library** de CapCut (fotos/vídeos online).
 
+---
+
+### Exportación H.264 MP4, menús/popups Wayland, reproducción de Library e inicio de sesión CEF + OAuth: RESUELTOS y verificados en vivo (30-nov-2026)
+
+Verificado en vivo en CachyOS x86_64 (KDE Plasma Wayland 2560×1440 @ 1.25×, RTX 5060 Ti). Los 5 parches (`patches/01`–`05`) se han regenerado sobre `411f2844cbd44754f727c2ebd22d7a168a506097`, comprobados con `git apply --check` y verificados idénticos byte a byte frente al árbol compartido.
+
+1. **Exportación completa de vídeo H.264 MP4 (`patches/04`, `patches/05`)**:
+   - Arreglado el botón **Export** y el pipeline completo `VideoToolbox` (`VTCompressionSession*` + `CMVideoFormatDescriptionCreateFromH264ParameterSets` + `CMSampleBuffer` + `CVPixelBuffer`) y `Metal` (`MTLParallelRenderCommandEncoder`, `MTLBlitCommandEncoder`, `MTLCommandBuffer`).
+   - Verificado en vivo por el usuario: la ventana de Exportación abre, permite elegir opciones y **exporta MP4 H.264 correctamente**.
+2. **Menús transparentes, popups/desplegables en Wayland y tooltips de arrastre (`patches/04`)**:
+   - Corregido el fondo gris opaco en menús contextuales y desplegables de Exportar, la reapertura de popups en Wayland (`sdl3`/`appkit`) y las ventanas flotantes click-through al arrastrar clips en la línea de tiempo.
+   - Verificado en vivo por el usuario: menús, desplegables y arrastre en línea de tiempo funcionan limpios.
+3. **Reproducción de fotos y vídeos online de la Library (`patches/05`)**:
+   - Resuelto el crash (`SIGSEGV`) en `libavcodec.dylib` al abrir y reproducir medios de la Library de CapCut.
+   - Verificado en vivo por el usuario: fotos y vídeos de la Library cargan y se reproducen sin crashear.
+4. **Inicio de sesión completo (CEF WebView + OAuth `capcut://`) (`patches/01`, `patches/02`, `patches/04`, `patches/05`)**:
+   - **Mach Port Rendezvous, audit trailers y `libbsm`** (`crates/darwin`): implementados `AuditToken` y los 8 accesores `audit_token_to_*` expuestos bajo `/usr/lib/libbsm*.dylib`, `DISPATCH_SOURCE_TYPE_MACH_RECV` (`EVFILT_MACHPORT`) con re-armado `EV_ENABLE`, derechos combinados receive+send (`MPO_INSERT_SEND_RIGHT`, `srdelta` en `mach_port_destruct`), `MACH_MSG_OOL_DESCRIPTOR` vía `memfd`+`SCM_RIGHTS`+`mmap`, `Right::FilePort` (`fileport_makeport`/`fileport_makefd`), transferencia de `TASK_SELF`/`SPECIAL`/`THREAD`/`DEAD`, `voucher_mach_msg_*` y entrega real de notificaciones `MACH_NOTIFY_DEAD_NAME` (`0o110`) incluyendo puertos registrados antes de `move_receive` (evita el bloqueo permanente de `CrBrowserMain` en `GpuChannelHost::DestroyChannel -> GpuChannel::Flush` cuando el helper GPU sale).
+   - **GPU/IOSurface cross-process y fallback de compositor** (`crates/iosurface`, `crates/opengl`, `crates/metal`): `IOSurface` respaldado por `memfd` compartido entre procesos (`IOSurfaceCreateMachPort`, `IOSurfaceLookupFromMachPort`, `IOSurfaceSetPurgeable` y sincronización de `seed`/`use_count`), `CGLTexImageIOSurface2D` (devuelve `kCGLBadAttribute` para fallback limpio a composición software sin segfault) y `MTLCopyAllDevicesWithObserver`/`MTLRemoveDeviceObserver` + constantes `MTL*`.
+   - **Compositor `CALayer` / `CATransaction` y fuentes de Blink** (`crates/appkit`, `crates/foundation`): movido `setWantsExtendedDynamicRangeContent:`/`wantsExtendedDynamicRangeContent` a `CALayer`, añadidos `setContentsChanged`, `setSublayers:`, `insertSublayer:above:/below:`, `transform`/`sublayerTransform` (`CATransform3D`), `contentsRect`, `edgeAntialiasingMask`, `borderColor`/`borderWidth`, `CATransaction` `addCommitHandler:forPhase:`/`setCompletionBlock:`, `NSFontManager` (`availableFonts`, `traitsOfFont:`, `weightOfFont:`, `convertFont:toSize:`), `NSFont` (`fontWithSize:`, `screenFont`, `printerFont`, `coveredCharacterSet`) y `NSCharacterSet` `longCharacterIsMember:`.
+   - **Callback OAuth en Linux (`x-scheme-handler/capcut`)**: registrado `~/.local/share/applications/capcut-rosemary.desktop` (`Exec=.../rosemary run .../CapCut.app %u`, `MimeType=x-scheme-handler/capcut;`) para que el botón **Open CapCut** del navegador reenvíe `capcut://...` vía `appkit::launch` (`GURL` / `application:openURLs:`) a la instancia en ejecución.
+   - **Verificado en vivo por el usuario**: la ventana **Sign in** de CEF renderiza nítida, abre el login OAuth en el navegador, recibe el callback `capcut://` y **inicia sesión con cuenta Pro (`Orii 966`, Spaces, Project sync)**.
+   - **Skia/Flutter MSL** (`crates/metal_translate`): shaders MSL de Lynx/Skia ya traducen con 0 errores.
+
+**Pendiente (último frente abierto)**:
+- **Ventana Pro (`Subscription Service`)**:
+  1. Abre en blanco (o con overlay `Loading...` de ancho ~0 en `(0, 0)` por viewport `0×0` de `LynxView` / `setFrame:`).
+  2. Al cerrar la ventana Pro se produce `SIGABRT` (`exit 134`): `rosemary: objc: unrecognized selector sent to instance of nil: setRenderPipelineState:` (codificador Metal destruido o receptor nulo/liberado durante el teardown de la ventana).
+
+
 

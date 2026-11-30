@@ -764,11 +764,36 @@ index 00000000..5241c04c
 +    out.push(("_malloc_logger".to_string(), corefoundation::base::global_cell("_malloc_logger", 0)));
 +    out
 +}
+diff --git a/crates/appkit/src/cgfont.rs b/crates/appkit/src/cgfont.rs
+index 64223891..d1a4d95e 100644
+--- a/crates/appkit/src/cgfont.rs
++++ b/crates/appkit/src/cgfont.rs
+@@ -486,6 +486,12 @@ pub unsafe extern "C" fn CGFontCopyTableForTag(font: CFTypeRef, tag: u32) -> CFT
+     unsafe { coretext::CTFontCopyTable(font, tag, 0) }
+ }
+ 
++/// `CFStringRef CGFontCopyPostScriptName(CGFontRef)`
++pub unsafe extern "C" fn CGFontCopyPostScriptName(font: CFTypeRef) -> CFTypeRef {
++    // SAFETY: a font this runtime made, or null.
++    unsafe { coretext::CTFontCopyPostScriptName(font) }
++}
++
+ /// `CFIndex CTFontGetGlyphCount(CTFontRef)`
+ pub unsafe extern "C" fn CTFontGetGlyphCount(font: CFTypeRef) -> isize {
+     coretext::loaded(font).map_or(0, |face| face.face().number_of_glyphs() as isize)
+@@ -633,6 +639,7 @@ exports::exports! {
+         "CGFontGetXHeight" => CGFontGetXHeight,
+         "CGFontGetGlyphAdvances" => CGFontGetGlyphAdvances,
+         "CGFontCopyTableForTag" => CGFontCopyTableForTag,
++        "CGFontCopyPostScriptName" => CGFontCopyPostScriptName,
+         "CTFontCreateWithPlatformFont" => CTFontCreateWithPlatformFont,
+         "CTFontGetPlatformFont" => CTFontGetPlatformFont,
+         "CTFontGetGlyphCount" => CTFontGetGlyphCount,
 diff --git a/crates/appkit/src/classes.rs b/crates/appkit/src/classes.rs
-index 18cd730f..e6c8f601 100644
+index 18cd730f..bb97be89 100644
 --- a/crates/appkit/src/classes.rs
 +++ b/crates/appkit/src/classes.rs
-@@ -39,11 +39,18 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
+@@ -39,11 +39,21 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
          Some("CALayer"),
          crate::layer::METAL_INSTANCE_SIZE,
      ),
@@ -778,6 +803,9 @@ index 18cd730f..e6c8f601 100644
      ("CAPropertyAnimation", Some("CAAnimation"), 0),
      ("CABasicAnimation", Some("CAPropertyAnimation"), 0),
      ("CAMediaTimingFunction", None, 0),
++    ("CATransaction", None, 0),
++    ("NSGestureRecognizer", None, 0),
++    ("NSClickGestureRecognizer", Some("NSGestureRecognizer"), 0),
 +    // CoreImage classes; see `crate::coreimage`.
 +    ("CIImage", None, crate::coreimage::IMAGE_INSTANCE_SIZE),
 +    ("CIContext", None, crate::coreimage::CONTEXT_INSTANCE_SIZE),
@@ -787,7 +815,7 @@ index 18cd730f..e6c8f601 100644
      ("NSControl", Some("NSView"), 0),
      ("NSButton", Some("NSControl"), 0),
      ("NSPopUpButton", Some("NSButton"), 0),
-@@ -102,6 +109,11 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
+@@ -102,6 +112,11 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
          Some("NSView"),
          crate::opengl::VIEW_INSTANCE_SIZE,
      ),
@@ -908,10 +936,48 @@ index 2f1f6db1..3ab4e599 100644
      });
      methods!(class, {
 diff --git a/crates/appkit/src/coreanimation.rs b/crates/appkit/src/coreanimation.rs
-index 54e4cb04..f13e1328 100644
+index 54e4cb04..9c9ab2a1 100644
 --- a/crates/appkit/src/coreanimation.rs
 +++ b/crates/appkit/src/coreanimation.rs
-@@ -118,6 +118,8 @@ struct Node {
+@@ -102,6 +102,24 @@ fn named_timing(name: &str) -> Option<[f64; 4]> {
+     })
+ }
+ 
++/// `CATransform3D`: 4×4 column-major matrix of `CGFloat`s.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct CATransform3D {
++    pub m: [f64; 16],
++}
++
++impl CATransform3D {
++    pub(crate) const IDENTITY: Self = Self {
++        m: [
++            1.0, 0.0, 0.0, 0.0,
++            0.0, 1.0, 0.0, 0.0,
++            0.0, 0.0, 1.0, 0.0,
++            0.0, 0.0, 0.0, 1.0,
++        ],
++    };
++}
++
+ //
+ // Layers
+ //
+@@ -109,6 +127,12 @@ fn named_timing(name: &str) -> Option<[f64; 4]> {
+ struct Node {
+     position: NSPoint,
+     anchor: NSPoint,
++    transform: CATransform3D,
++    sublayer_transform: CATransform3D,
++    contents_rect: NSRect,
++    edge_antialiasing_mask: u32,
++    border_color: usize,
++    border_width: f64,
+     /// Premultiplied-later straight RGBA, or `None` for no background.
+     background: Option<[f64; 4]>,
+     /// The `CGColorRef` `-backgroundColor` answers, retained.
+@@ -118,6 +142,8 @@ struct Node {
      superlayer: usize,
      masks_to_bounds: bool,
      hidden: bool,
@@ -920,7 +986,25 @@ index 54e4cb04..f13e1328 100644
      opacity: f64,
      /// `-cornerRadius`, in points.
      corner_radius: f64,
-@@ -153,6 +155,8 @@ impl Default for Node {
+@@ -147,12 +173,26 @@ impl Default for Node {
+         Node {
+             position: NSPoint::default(),
+             anchor: NSPoint { x: 0.5, y: 0.5 },
++            transform: CATransform3D::IDENTITY,
++            sublayer_transform: CATransform3D::IDENTITY,
++            contents_rect: NSRect {
++                origin: NSPoint { x: 0.0, y: 0.0 },
++                size: NSSize {
++                    width: 1.0,
++                    height: 1.0,
++                },
++            },
++            edge_antialiasing_mask: 0xf,
++            border_color: 0,
++            border_width: 0.0,
+             background: None,
+             background_object: 0,
+             sublayers: Vec::new(),
              superlayer: 0,
              masks_to_bounds: false,
              hidden: false,
@@ -929,7 +1013,227 @@ index 54e4cb04..f13e1328 100644
              opacity: 1.0,
              corner_radius: 0.0,
              metadata_revision: 0,
-@@ -861,6 +865,25 @@ unsafe extern "C" fn set_hidden(receiver: Id, _sel: Sel, value: u8) {
+@@ -245,6 +285,7 @@ pub(crate) fn forget(layer: Id) {
+         objc::arc::release(running.object as Id);
+     }
+     objc::arc::release(node.background_object as Id);
++    objc::arc::release(node.border_color as Id);
+     count_surface_layers(0, node.contents);
+     let_go_of_contents(node.contents);
+ }
+@@ -445,10 +486,23 @@ fn scene_root_key(nodes: &HashMap<usize, Node>, layer: usize) -> usize {
+     at
+ }
+ 
++fn surface_seed(contents: usize) -> u64 {
++    if contents != 0 && iosurface::is_surface(contents as CFTypeRef) {
++        // SAFETY: `contents` is a retained live `IOSurfaceRef` owned by `Node`.
++        u64::from(unsafe { iosurface::IOSurfaceGetSeed(contents as CFTypeRef) })
++    } else {
++        0
++    }
++}
++
+ /// Source-local raster revision. A mutation in another window cannot force
+ /// this view to repaint its unchanged immutable CPU capture.
+ pub(crate) fn native_scene_content_revision(layer: Id) -> u64 {
+-    read_node(layer, |node| node.map_or(0, |node| node.contents_revision))
++    read_node(layer, |node| {
++        node.map_or(0, |node| {
++            node.contents_revision ^ surface_seed(node.contents).rotate_left(17)
++        })
++    })
+ }
+ 
+ /// Only descendants contribute their metadata to an ancestor's CPU pixels.
+@@ -465,7 +519,9 @@ pub(crate) fn native_scene_descendant_revision(layer: Id) -> u64 {
+             let Some(node) = nodes.get(&id) else {
+                 return 0;
+             };
+-            (node.contents_revision ^ node.metadata_revision.wrapping_mul(0x9e3779b97f4a7c15))
++            (node.contents_revision
++                ^ surface_seed(node.contents).rotate_left(17)
++                ^ node.metadata_revision.wrapping_mul(0x9e3779b97f4a7c15))
+                 ^ node
+                     .sublayers
+                     .iter()
+@@ -506,8 +562,9 @@ pub(crate) fn native_scene_tree_revision(layer: Id) -> u64 {
+             let Some(node) = nodes.get(&id) else {
+                 return 0;
+             };
+-            let mut value =
+-                node.contents_revision ^ node.metadata_revision.wrapping_mul(0x9e3779b97f4a7c15);
++            let mut value = node.contents_revision
++                ^ surface_seed(node.contents).rotate_left(17)
++                ^ node.metadata_revision.wrapping_mul(0x9e3779b97f4a7c15);
+             for (index, child) in node.sublayers.iter().enumerate() {
+                 value = value.wrapping_add(
+                     ((index as u64) + 1).wrapping_mul(0xbf58476d1ce4e5b9)
+@@ -822,10 +879,163 @@ unsafe extern "C" fn insert_sublayer_at_index(receiver: Id, _sel: Sel, layer: Id
+     insert(receiver, layer, Some(index as usize));
+ }
+ 
++unsafe extern "C" fn insert_sublayer_above(receiver: Id, _sel: Sel, layer: Id, sibling: Id) {
++    if layer.is_null() || layer == receiver || layer == sibling {
++        return;
++    }
++    objc::arc::retain(layer);
++    detach(layer);
++    with_node(receiver, |node| {
++        let pos = node
++            .sublayers
++            .iter()
++            .position(|&c| c == sibling as usize)
++            .map_or(node.sublayers.len(), |i| i + 1);
++        node.sublayers.insert(pos, layer as usize);
++    });
++    with_node(layer, |node| node.superlayer = receiver as usize);
++    changed(receiver);
++}
++
++unsafe extern "C" fn insert_sublayer_below(receiver: Id, _sel: Sel, layer: Id, sibling: Id) {
++    if layer.is_null() || layer == receiver || layer == sibling {
++        return;
++    }
++    objc::arc::retain(layer);
++    detach(layer);
++    with_node(receiver, |node| {
++        let pos = node
++            .sublayers
++            .iter()
++            .position(|&c| c == sibling as usize)
++            .unwrap_or(0);
++        node.sublayers.insert(pos, layer as usize);
++    });
++    with_node(layer, |node| node.superlayer = receiver as usize);
++    changed(receiver);
++}
++
++unsafe extern "C" fn set_sublayers(receiver: Id, _sel: Sel, array: Id) {
++    let mut new_children: Vec<Id> = Vec::new();
++    if !array.is_null() {
++        let count_sel = objc::sel::get("count");
++        let obj_sel = objc::sel::get("objectAtIndex:");
++        if let Some(class) = unsafe { objc::object::class_of(array) }
++            && let (Some(count_m), Some(obj_m)) = (class.method(count_sel), class.method(obj_sel))
++        {
++            let count_fn: unsafe extern "C" fn(Id, Sel) -> usize =
++                unsafe { std::mem::transmute(count_m.implementation()) };
++            let obj_at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
++                unsafe { std::mem::transmute(obj_m.implementation()) };
++            let count = unsafe { count_fn(array, count_sel) };
++            for i in 0..count {
++                let child = unsafe { obj_at(array, obj_sel, i) };
++                if !child.is_null() && child != receiver {
++                    objc::arc::retain(child);
++                    new_children.push(child);
++                }
++            }
++        }
++    }
++    let old_children = with_node(receiver, |node| std::mem::take(&mut node.sublayers));
++    for old in old_children {
++        with_node(old as Id, |child| {
++            if child.superlayer == receiver as usize {
++                child.superlayer = 0;
++            }
++        });
++        objc::arc::release(old as Id);
++    }
++    for &child in &new_children {
++        detach(child);
++        with_node(child, |node| node.superlayer = receiver as usize);
++    }
++    with_node(receiver, |node| {
++        node.sublayers = new_children.into_iter().map(|c| c as usize).collect();
++    });
++    changed(receiver);
++}
++
+ unsafe extern "C" fn remove_from_superlayer(receiver: Id, _sel: Sel) {
+     detach(receiver);
+ }
+ 
++unsafe extern "C" fn transform(receiver: Id, _sel: Sel) -> CATransform3D {
++    read_node(receiver, |node| {
++        node.map_or(CATransform3D::IDENTITY, |node| node.transform)
++    })
++}
++
++unsafe extern "C" fn set_transform(receiver: Id, _sel: Sel, t: CATransform3D) {
++    with_node(receiver, |node| node.transform = t);
++    changed_metadata(receiver);
++}
++
++unsafe extern "C" fn sublayer_transform(receiver: Id, _sel: Sel) -> CATransform3D {
++    read_node(receiver, |node| {
++        node.map_or(CATransform3D::IDENTITY, |node| node.sublayer_transform)
++    })
++}
++
++unsafe extern "C" fn set_sublayer_transform(receiver: Id, _sel: Sel, t: CATransform3D) {
++    with_node(receiver, |node| node.sublayer_transform = t);
++    changed_metadata(receiver);
++}
++
++unsafe extern "C" fn layer_contents_rect(receiver: Id, _sel: Sel) -> NSRect {
++    read_node(receiver, |node| {
++        node.map_or(
++            NSRect {
++                origin: NSPoint { x: 0.0, y: 0.0 },
++                size: NSSize {
++                    width: 1.0,
++                    height: 1.0,
++                },
++            },
++            |node| node.contents_rect,
++        )
++    })
++}
++
++unsafe extern "C" fn set_contents_rect(receiver: Id, _sel: Sel, rect: NSRect) {
++    with_node(receiver, |node| node.contents_rect = rect);
++    changed_metadata(receiver);
++}
++
++unsafe extern "C" fn edge_antialiasing_mask(receiver: Id, _sel: Sel) -> u32 {
++    read_node(receiver, |node| {
++        node.map_or(0xf, |node| node.edge_antialiasing_mask)
++    })
++}
++
++unsafe extern "C" fn set_edge_antialiasing_mask(receiver: Id, _sel: Sel, mask: u32) {
++    with_node(receiver, |node| node.edge_antialiasing_mask = mask);
++}
++
++unsafe extern "C" fn border_color(receiver: Id, _sel: Sel) -> CFTypeRef {
++    read_node(receiver, |node| {
++        node.map_or(std::ptr::null(), |node| node.border_color as CFTypeRef)
++    })
++}
++
++unsafe extern "C" fn set_border_color(receiver: Id, _sel: Sel, color: CFTypeRef) {
++    let retained = objc::arc::retain(color as Id) as usize;
++    let old = with_node(receiver, |node| {
++        std::mem::replace(&mut node.border_color, retained)
++    });
++    objc::arc::release(old as Id);
++    changed_metadata(receiver);
++}
++
++unsafe extern "C" fn border_width(receiver: Id, _sel: Sel) -> f64 {
++    read_node(receiver, |node| node.map_or(0.0, |node| node.border_width))
++}
++
++unsafe extern "C" fn set_border_width(receiver: Id, _sel: Sel, width: f64) {
++    with_node(receiver, |node| node.border_width = width.max(0.0));
++    changed_metadata(receiver);
++}
++
+ unsafe extern "C" fn masks_to_bounds(receiver: Id, _sel: Sel) -> u8 {
+     read_node(receiver, |node| {
+         u8::from(node.is_some_and(|node| node.masks_to_bounds))
+@@ -861,6 +1071,25 @@ unsafe extern "C" fn set_hidden(receiver: Id, _sel: Sel, value: u8) {
      changed_metadata(receiver);
  }
  
@@ -955,7 +1259,95 @@ index 54e4cb04..f13e1328 100644
  unsafe extern "C" fn opacity(receiver: Id, _sel: Sel) -> f32 {
      read_node(receiver, |node| node.map_or(1.0, |node| node.opacity)) as f32
  }
-@@ -3476,7 +3499,14 @@ pub(crate) fn install() {
+@@ -1004,6 +1233,22 @@ unsafe extern "C" fn set_contents(receiver: Id, _sel: Sel, contents: Id) {
+     replace_contents(receiver, contents);
+ }
+ 
++/// `-setContentsChanged` (CoreAnimation SPI used by Chromium to signal in-place
++/// updates to a layer's attached `IOSurface` without reassigning `contents`).
++unsafe extern "C" fn set_contents_changed(receiver: Id, _sel: Sel) {
++    let contents = read_node(receiver, |node| node.map_or(0, |node| node.contents));
++    if contents != 0 {
++        with_node(receiver, |node| {
++            node.surface_snapshot = None;
++            node.surface_publication = None;
++            node.decoded = None;
++        });
++        replace_contents(receiver, contents as Id);
++    } else {
++        changed(receiver);
++    }
++}
++
+ fn replace_contents(receiver: Id, contents: Id) -> bool {
+     // Reserve a revision before doing any expensive pixel work, but do not
+     // block unrelated layers on the global NODES mutex while comparing bytes.
+@@ -1154,17 +1399,25 @@ pub(crate) fn has_surface_publications() -> bool {
+     SURFACE_LAYERS.load(Ordering::Relaxed) > 0
+ }
+ 
+-/// Check an attached Metal owner when its scene is captured, never on the
++/// Check an attached owner when its scene is captured, never on the
+ /// high-frequency event pump. In-place IOSurface writes still poll the owner.
+-pub(crate) fn metal_subtree_has_surface(root: Id) -> bool {
++pub(crate) fn metal_subtree_has_surface_excluding(root: Id, excluded: &[usize]) -> bool {
+     if !has_surface_publications() || root.is_null() {
+         return false;
+     }
+     read_all_nodes(|nodes| {
+-        fn visit(nodes: &HashMap<usize, Node>, id: usize, depth: usize) -> bool {
++        fn visit(
++            nodes: &HashMap<usize, Node>,
++            id: usize,
++            excluded: &[usize],
++            depth: usize,
++        ) -> bool {
+             if depth >= 64 {
+                 return false;
+             }
++            if depth > 0 && excluded.contains(&id) {
++                return false;
++            }
+             let Some(node) = nodes.get(&id) else {
+                 return false;
+             };
+@@ -1172,9 +1425,9 @@ pub(crate) fn metal_subtree_has_surface(root: Id) -> bool {
+                 || node
+                     .sublayers
+                     .iter()
+-                    .any(|child| visit(nodes, *child, depth + 1))
++                    .any(|child| visit(nodes, *child, excluded, depth + 1))
+         }
+-        visit(nodes, root as usize, 0)
++        visit(nodes, root as usize, excluded, 0)
+     })
+ }
+ 
+@@ -3467,19 +3720,42 @@ pub(crate) fn install() {
+         "backgroundColor" => background_color, c"^{CGColor=}16@0:8";
+         "setBackgroundColor:" => set_background_color, c"v24@0:8^{CGColor=}16";
+         "sublayers" => sublayers, c"@16@0:8";
++        "setSublayers:" => set_sublayers, c"v24@0:8@16";
+         "superlayer" => superlayer, c"@16@0:8";
+         "addSublayer:" => add_sublayer, c"v24@0:8@16";
+         "insertSublayer:atIndex:" => insert_sublayer_at_index, c"v28@0:8@16I24";
++        "insertSublayer:above:" => insert_sublayer_above, c"v32@0:8@16@24";
++        "insertSublayer:below:" => insert_sublayer_below, c"v32@0:8@16@24";
+         "removeFromSuperlayer" => remove_from_superlayer, c"v16@0:8";
++        "transform" => transform, c"{CATransform3D=dddddddddddddddd}16@0:8";
++        "setTransform:" => set_transform, c"v144@0:8{CATransform3D=dddddddddddddddd}16";
++        "sublayerTransform" => sublayer_transform, c"{CATransform3D=dddddddddddddddd}16@0:8";
++        "setSublayerTransform:" => set_sublayer_transform, c"v144@0:8{CATransform3D=dddddddddddddddd}16";
++        "contentsRect" => layer_contents_rect, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
++        "setContentsRect:" => set_contents_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
++        "edgeAntialiasingMask" => edge_antialiasing_mask, c"I16@0:8";
++        "setEdgeAntialiasingMask:" => set_edge_antialiasing_mask, c"v20@0:8I16";
++        "borderColor" => border_color, c"^{CGColor=}16@0:8";
++        "setBorderColor:" => set_border_color, c"v24@0:8^{CGColor=}16";
++        "borderWidth" => border_width, c"d16@0:8";
++        "setBorderWidth:" => set_border_width, c"v24@0:8d16";
+         "masksToBounds" => masks_to_bounds, c"c16@0:8";
+         "setMasksToBounds:" => set_masks_to_bounds, c"v20@0:8c16";
          "cornerRadius" => corner_radius, c"d16@0:8";
          "setCornerRadius:" => set_corner_radius, c"v24@0:8d16";
          "isHidden" => is_hidden, c"c16@0:8";
@@ -970,6 +1362,135 @@ index 54e4cb04..f13e1328 100644
          "opacity" => opacity, c"f16@0:8";
          "contents" => contents, c"@16@0:8";
          "setContents:" => set_contents, c"v24@0:8@16";
++        "setContentsChanged" => set_contents_changed, c"v16@0:8";
+         "contentsGravity" => contents_gravity, c"@16@0:8";
+         "setContentsGravity:" => set_contents_gravity, c"v24@0:8@16";
+         "setOpacity:" => set_opacity, c"v20@0:8f16";
+@@ -5139,6 +5415,68 @@ mod tests {
+         objc::arc::pool_pop(pool);
+     }
+ 
++    #[test]
++    fn non_metal_child_view_with_iosurface_sublayer_updates_in_metal_window() {
++        if !sdl3::isolated::run_here() {
++            return;
++        }
++        crate::bootstrap();
++        if !sdl3::may_pump() {
++            return;
++        }
++        let pool = objc::arc::pool_push();
++        let win_cls = objc::class::lookup(c"NSWindow").unwrap();
++        let metal_cls = objc::class::ptr(objc::class::lookup(c"CAMetalLayer").unwrap()) as Id;
++        let ca_cls = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
++        let win = objc::object::create_instance(win_cls, 0);
++        if !unsafe {
++            crate::window::init_with_content_rect_for_tests(win, rect(0., 0., 64., 48.))
++        } {
++            objc::arc::release(win);
++            objc::arc::pool_pop(pool);
++            return;
++        }
++        let sdl = unsafe { crate::window::sdl_window(win) };
++        let view_cls = objc::class::lookup(c"NSView").unwrap();
++        let make_view = |w: f64, h: f64| -> Id {
++            let v = objc::object::create_instance(view_cls, 0);
++            send::<NSRect, Id>(v, "initWithFrame:", rect(0., 0., w, h))
++        };
++        let content = make_view(64., 48.);
++        let metal_layer: Id = send(metal_cls, "layer", ());
++        send::<Id, ()>(content, "setLayer:", metal_layer);
++        send::<Id, ()>(win, "setContentView:", content);
++
++        let flutter_view = make_view(64., 48.);
++        let flutter_layer: Id = send(ca_cls, "layer", ());
++        send::<Id, ()>(flutter_view, "setLayer:", flutter_layer);
++        send::<Id, ()>(content, "addSubview:", flutter_view);
++
++        let surface_layer: Id = send(ca_cls, "layer", ());
++        send::<NSRect, ()>(surface_layer, "setFrame:", rect(0., 0., 64., 48.));
++        send::<Id, ()>(flutter_layer, "addSublayer:", surface_layer);
++
++        let img = surface();
++        // First attached with empty/transparent pixels (before GPU completion).
++        replace_contents(surface_layer, img as Id);
++        crate::view::flush_metal_scenes();
++        assert_eq!(crate::view::surface_poll_owner_count_for_test(sdl), 1);
++
++        // Now GPU finishes and publishes opaque pixels into the IOSurface.
++        publish(img, [10, 20, 30, 255, 10, 20, 30, 255]);
++        crate::view::flush_metal_scenes();
++        let updated = crate::view::metal_scene(sdl).unwrap();
++        let native = updated
++            .iter()
++            .find(|item| item.native_pixels.is_some())
++            .expect("non-Metal child view IOSurface must appear in Metal scene after publication");
++        assert_eq!(&native.native_pixels.as_ref().unwrap()[..4], &[10, 20, 30, 255]);
++
++        unsafe { corefoundation::api::CFRelease(img) };
++        objc::arc::release(win);
++        objc::arc::pool_pop(pool);
++    }
++
+     #[test]
+     fn deep_large_rounded_masks_bound_aggregate_cpu_scratch_and_match_untiled_pixels() {
+         crate::bootstrap();
+@@ -6067,4 +6405,55 @@ mod tests {
+         );
+         objc::arc::pool_pop(pool);
+     }
++
++    #[test]
++    fn sublayer_ordering_transform_and_contents_changed_work_through_objc() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
++        let root: Id = send(class, "layer", ());
++        let a: Id = send(class, "layer", ());
++        let b: Id = send(class, "layer", ());
++        let c: Id = send(class, "layer", ());
++
++        send::<Id, ()>(root, "addSublayer:", a);
++        let insert_above: unsafe extern "C" fn(Id, Sel, Id, Id) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let insert_below: unsafe extern "C" fn(Id, Sel, Id, Id) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe {
++            insert_above(root, objc::sel::get("insertSublayer:above:"), c, a);
++            insert_below(root, objc::sel::get("insertSublayer:below:"), b, c);
++        }
++        let order = read_node(root, |n| n.unwrap().sublayers.clone());
++        assert_eq!(order, vec![a as usize, b as usize, c as usize]);
++
++        let array = corefoundation::collections::new_array(
++            &[c as CFTypeRef, a as CFTypeRef],
++            corefoundation::callbacks::Policy::from_type_callbacks(),
++            false,
++        );
++        send::<Id, ()>(root, "setSublayers:", array as Id);
++        unsafe { corefoundation::api::CFRelease(array) };
++        let order = read_node(root, |n| n.unwrap().sublayers.clone());
++        assert_eq!(order, vec![c as usize, a as usize]);
++        assert_eq!(read_node(b, |n| n.unwrap().superlayer), 0);
++
++        let mut t = CATransform3D::IDENTITY;
++        t.m[12] = 15.0;
++        t.m[13] = -25.0;
++        let set_t: unsafe extern "C" fn(Id, Sel, CATransform3D) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let get_t: unsafe extern "C" fn(Id, Sel) -> CATransform3D =
++            unsafe { std::mem::transmute(objc::msg::entry_stret()) };
++        unsafe {
++            set_t(root, objc::sel::get("setTransform:"), t);
++            assert_eq!(get_t(root, objc::sel::get("transform")), t);
++            set_t(root, objc::sel::get("setSublayerTransform:"), t);
++            assert_eq!(get_t(root, objc::sel::get("sublayerTransform")), t);
++        }
++
++        send::<(), ()>(root, "setContentsChanged", ());
++        objc::arc::pool_pop(pool);
++    }
+ }
 diff --git a/crates/appkit/src/coreimage.rs b/crates/appkit/src/coreimage.rs
 new file mode 100644
 index 00000000..c59f37c3
@@ -3050,8 +3571,615 @@ index 00000000..c59f37c3
 +        objc::arc::pool_pop(pool);
 +    }
 +}
+diff --git a/crates/appkit/src/ctline.rs b/crates/appkit/src/ctline.rs
+index c5c2aca0..bf74ffb7 100644
+--- a/crates/appkit/src/ctline.rs
++++ b/crates/appkit/src/ctline.rs
+@@ -10,6 +10,7 @@
+ //! glyph.
+ 
+ use std::ffi::c_void;
++use std::sync::Arc;
+ 
+ use corefoundation::base::CFTypeRef;
+ use foundation::geometry::{NSPoint, NSRect, NSSize};
+@@ -32,13 +33,24 @@ struct Run {
+     font: CFTypeRef,
+     /// A `CGColor`, retained, or null to draw in the context's fill colour.
+     color: CFTypeRef,
++    /// Retained `CFDictionary` of the run's attributes (always includes `NSFont`).
++    attributes: CFTypeRef,
+     underline: i64,
++    range_start: usize,
++    range_len: usize,
++    ascent: f64,
++    descent: f64,
++    leading: f64,
+     glyphs: Vec<Glyph>,
++    glyph_ids: Vec<u16>,
++    positions: Vec<NSPoint>,
++    advances: Vec<NSSize>,
++    indices: Vec<isize>,
+ }
+ 
+ impl Drop for Run {
+     fn drop(&mut self) {
+-        for object in [self.font, self.color] {
++        for object in [self.font, self.color, self.attributes] {
+             if !object.is_null() {
+                 // SAFETY: references this run took.
+                 unsafe { corefoundation::api::CFRelease(object) };
+@@ -47,16 +59,41 @@ impl Drop for Run {
+     }
+ }
+ 
++#[repr(C)]
++struct RunObject {
++    isa: *const c_void,
++    run: *const Run,
++}
++
+ pub struct Line {
+-    runs: Vec<Run>,
++    runs: Vec<Arc<Run>>,
++    /// Retained `CFArray` of `CTRun` objects wrapping each entry of `runs`.
++    run_objects: CFTypeRef,
+     width: f64,
+     ascent: f64,
+     descent: f64,
+     leading: f64,
+-    /// UTF-16 units in the string the line was made from.
++    /// Start offset in UTF-16 units in the source string.
++    start: usize,
++    /// UTF-16 units in the slice the line was made from.
+     length: usize,
+ }
+ 
++impl Drop for Line {
++    fn drop(&mut self) {
++        if !self.run_objects.is_null() {
++            // SAFETY: reference this line owns.
++            unsafe { corefoundation::api::CFRelease(self.run_objects) };
++        }
++    }
++}
++
++#[repr(C)]
++struct TypesetterObject {
++    isa: *const c_void,
++    string: CFTypeRef,
++}
++
+ #[repr(C)]
+ struct LineObject {
+     isa: *const c_void,
+@@ -185,7 +222,41 @@ fn next_tab(paragraph: &Paragraph, x: f64) -> f64 {
+ /// `kCGFontIndexInvalid`: the glyph of a character with nothing to draw.
+ const INVISIBLE: u16 = 0xFFFF;
+ 
+-fn layout(string: Id) -> Line {
++fn run_attributes_dict(attributes: CFTypeRef, font: CFTypeRef) -> CFTypeRef {
++    let mut pairs = Vec::new();
++    let mut has_font = false;
++    let font_key = foundation::notification::name_object("NSFont") as CFTypeRef;
++    if !attributes.is_null()
++        && let Some(dict) = unsafe { corefoundation::collections::dictionary(attributes) }
++    {
++        for &(k, v) in dict.entries() {
++            if unsafe { corefoundation::api::CFEqual(k, font_key) } != 0 {
++                has_font = true;
++            }
++            pairs.push((k, v));
++        }
++    }
++    if !has_font && !font.is_null() {
++        pairs.push((font_key, font));
++    }
++    corefoundation::collections::new_dictionary(
++        &pairs,
++        corefoundation::callbacks::Policy::from_key_callbacks(),
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    )
++}
++
++fn make_run_object(run: &Arc<Run>) -> CFTypeRef {
++    let class = objc::class::lookup(c"CTRun").expect("installed during bootstrap");
++    // SAFETY: `RunObject` is the registered layout.
++    let object = unsafe { corefoundation::base::allocate::<RunObject>(class) };
++    // SAFETY: a fresh allocation; `Arc::into_raw` transfers one strong ref to `run_dealloc`.
++    unsafe { (*object).run = Arc::into_raw(Arc::clone(run)) };
++    object as CFTypeRef
++}
++
++fn layout_range(string: Id, start_offset: usize, end_limit: usize) -> Line {
+     let length = send_length(string);
+     let text = send_id(string, "string");
+     // SAFETY: an NSString.
+@@ -193,11 +264,14 @@ fn layout(string: Id) -> Line {
+         let bytes = unsafe { foundation::string::bytes(text) };
+         String::from_utf8_lossy(&bytes).encode_utf16().collect()
+     };
++    let total = length.min(units.len());
++    let slice_start = start_offset.min(total);
++    let slice_end = end_limit.min(total).max(slice_start);
+     let mut runs = Vec::new();
+     let mut x = 0.0;
+     let (mut ascent, mut descent, mut leading) = (0.0f64, 0.0f64, 0.0f64);
+-    let mut at = 0;
+-    while at < length.min(units.len()) {
++    let mut at = slice_start;
++    while at < slice_end {
+         let mut effective = foundation::geometry::NSRange::default();
+         // SAFETY: `-attributesAtIndex:effectiveRange:`.
+         let attributes = unsafe {
+@@ -210,19 +284,29 @@ fn layout(string: Id) -> Line {
+                 &mut effective,
+             )
+         } as CFTypeRef;
+-        let end = (effective.location + effective.length).clamp(at + 1, units.len());
++        let end = (effective.location + effective.length).clamp(at + 1, slice_end);
+         let font = run_font(attributes);
+         let color = run_color(attributes);
++        let run_attrs = run_attributes_dict(attributes, font);
+         let paragraph = paragraph_of(attributes);
+         let kern = number(attribute(attributes, "NSKern")).unwrap_or(0.0);
+         let underline = number(attribute(attributes, "NSUnderline")).unwrap_or(0.0) as i64;
+         // SAFETY: a font this run holds.
+-        unsafe {
+-            ascent = ascent.max(coretext::CTFontGetAscent(font));
+-            descent = descent.max(coretext::CTFontGetDescent(font));
+-            leading = leading.max(coretext::CTFontGetLeading(font));
+-        }
++        let (run_ascent, run_descent, run_leading) = unsafe {
++            (
++                coretext::CTFontGetAscent(font),
++                coretext::CTFontGetDescent(font),
++                coretext::CTFontGetLeading(font),
++            )
++        };
++        ascent = ascent.max(run_ascent);
++        descent = descent.max(run_descent);
++        leading = leading.max(run_leading);
+         let mut glyphs = Vec::new();
++        let mut glyph_ids = Vec::new();
++        let mut positions = Vec::new();
++        let mut advances = Vec::new();
++        let mut indices = Vec::new();
+         let mut i = at;
+         while i < end {
+             let width = match (units[i], units.get(i + 1)) {
+@@ -263,27 +347,59 @@ fn layout(string: Id) -> Line {
+                 advance,
+                 index: i,
+             });
++            glyph_ids.push(glyph);
++            positions.push(NSPoint { x, y: 0.0 });
++            advances.push(NSSize {
++                width: advance,
++                height: 0.0,
++            });
++            indices.push(i as isize);
+             x += advance;
+             i += width;
+         }
+-        runs.push(Run {
++        runs.push(Arc::new(Run {
+             font,
+             color,
++            attributes: run_attrs,
+             underline,
++            range_start: at,
++            range_len: end - at,
++            ascent: run_ascent,
++            descent: run_descent,
++            leading: run_leading,
+             glyphs,
+-        });
++            glyph_ids,
++            positions,
++            advances,
++            indices,
++        }));
+         at = end;
+     }
++    let objs: Vec<CFTypeRef> = runs.iter().map(make_run_object).collect();
++    let run_objects = corefoundation::collections::new_array(
++        &objs,
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    for obj in objs {
++        unsafe { corefoundation::api::CFRelease(obj) };
++    }
+     Line {
+         runs,
++        run_objects,
+         width: x,
+         ascent,
+         descent,
+         leading,
+-        length: units.len(),
++        start: slice_start,
++        length: slice_end - slice_start,
+     }
+ }
+ 
++fn layout(string: Id) -> Line {
++    layout_range(string, 0, usize::MAX)
++}
++
+ fn send_length(string: Id) -> usize {
+     // SAFETY: `-length`, which an attributed string answers.
+     unsafe {
+@@ -376,10 +492,209 @@ pub unsafe extern "C" fn CTLineGetGlyphCount(line: CFTypeRef) -> isize {
+ 
+ /// `CFRange CTLineGetStringRange(CTLineRef)`.
+ pub unsafe extern "C" fn CTLineGetStringRange(line: CFTypeRef) -> foundation::geometry::NSRange {
+-    foundation::geometry::NSRange {
+-        location: 0,
+-        length: line_of(line).map_or(0, |l| l.length),
++    match line_of(line) {
++        Some(l) => foundation::geometry::NSRange {
++            location: l.start,
++            length: l.length,
++        },
++        None => foundation::geometry::NSRange::default(),
++    }
++}
++
++/// `CFArrayRef CTLineGetGlyphRuns(CTLineRef)`: non-owning array of `CTRunRef`.
++pub unsafe extern "C" fn CTLineGetGlyphRuns(line: CFTypeRef) -> CFTypeRef {
++    line_of(line).map_or(std::ptr::null(), |l| l.run_objects)
++}
++
++fn run_of<'a>(run: CFTypeRef) -> Option<&'a Run> {
++    if !is_kind(run, c"CTRun") {
++        return None;
++    }
++    // SAFETY: a run object made by `make_run_object`.
++    unsafe { (*(run as *const RunObject)).run.as_ref() }
++}
++
++fn run_slice_range(len: usize, range: foundation::geometry::NSRange) -> std::ops::Range<usize> {
++    let start = range.location.min(len);
++    let end = match range.length {
++        0 => len,
++        n => start.saturating_add(n).min(len),
++    };
++    start..end
++}
++
++pub unsafe extern "C" fn CTRunGetGlyphCount(run: CFTypeRef) -> isize {
++    run_of(run).map_or(0, |r| r.glyph_ids.len() as isize)
++}
++
++pub unsafe extern "C" fn CTRunGetAttributes(run: CFTypeRef) -> CFTypeRef {
++    run_of(run).map_or(std::ptr::null(), |r| r.attributes)
++}
++
++pub unsafe extern "C" fn CTRunGetStatus(_run: CFTypeRef) -> u32 {
++    0
++}
++
++pub unsafe extern "C" fn CTRunGetGlyphsPtr(run: CFTypeRef) -> *const u16 {
++    run_of(run).map_or(std::ptr::null(), |r| {
++        if r.glyph_ids.is_empty() {
++            std::ptr::null()
++        } else {
++            r.glyph_ids.as_ptr()
++        }
++    })
++}
++
++pub unsafe extern "C" fn CTRunGetGlyphs(
++    run: CFTypeRef,
++    range: foundation::geometry::NSRange,
++    buffer: *mut u16,
++) {
++    if buffer.is_null() {
++        return;
++    }
++    let Some(run) = run_of(run) else {
++        return;
++    };
++    let slice = &run.glyph_ids[run_slice_range(run.glyph_ids.len(), range)];
++    unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), buffer, slice.len()) };
++}
++
++pub unsafe extern "C" fn CTRunGetPositionsPtr(run: CFTypeRef) -> *const NSPoint {
++    run_of(run).map_or(std::ptr::null(), |r| {
++        if r.positions.is_empty() {
++            std::ptr::null()
++        } else {
++            r.positions.as_ptr()
++        }
++    })
++}
++
++pub unsafe extern "C" fn CTRunGetPositions(
++    run: CFTypeRef,
++    range: foundation::geometry::NSRange,
++    buffer: *mut NSPoint,
++) {
++    if buffer.is_null() {
++        return;
++    }
++    let Some(run) = run_of(run) else {
++        return;
++    };
++    let slice = &run.positions[run_slice_range(run.positions.len(), range)];
++    unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), buffer, slice.len()) };
++}
++
++pub unsafe extern "C" fn CTRunGetAdvances(
++    run: CFTypeRef,
++    range: foundation::geometry::NSRange,
++    buffer: *mut NSSize,
++) {
++    if buffer.is_null() {
++        return;
++    }
++    let Some(run) = run_of(run) else {
++        return;
++    };
++    let slice = &run.advances[run_slice_range(run.advances.len(), range)];
++    unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), buffer, slice.len()) };
++}
++
++pub unsafe extern "C" fn CTRunGetStringIndicesPtr(run: CFTypeRef) -> *const isize {
++    run_of(run).map_or(std::ptr::null(), |r| {
++        if r.indices.is_empty() {
++            std::ptr::null()
++        } else {
++            r.indices.as_ptr()
++        }
++    })
++}
++
++pub unsafe extern "C" fn CTRunGetStringIndices(
++    run: CFTypeRef,
++    range: foundation::geometry::NSRange,
++    buffer: *mut isize,
++) {
++    if buffer.is_null() {
++        return;
++    }
++    let Some(run) = run_of(run) else {
++        return;
++    };
++    let slice = &run.indices[run_slice_range(run.indices.len(), range)];
++    unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), buffer, slice.len()) };
++}
++
++pub unsafe extern "C" fn CTRunGetStringRange(run: CFTypeRef) -> foundation::geometry::NSRange {
++    run_of(run).map_or(foundation::geometry::NSRange::default(), |r| {
++        foundation::geometry::NSRange {
++            location: r.range_start,
++            length: r.range_len,
++        }
++    })
++}
++
++pub unsafe extern "C" fn CTRunGetTypographicBounds(
++    run: CFTypeRef,
++    range: foundation::geometry::NSRange,
++    ascent: *mut f64,
++    descent: *mut f64,
++    leading: *mut f64,
++) -> f64 {
++    let Some(run) = run_of(run) else {
++        return 0.0;
++    };
++    for (out, value) in [
++        (ascent, run.ascent),
++        (descent, run.descent),
++        (leading, run.leading),
++    ] {
++        if let Some(out) = unsafe { out.as_mut() } {
++            *out = value;
++        }
++    }
++    let slice = &run.advances[run_slice_range(run.advances.len(), range)];
++    slice.iter().map(|s| s.width).sum()
++}
++
++pub unsafe extern "C" fn CTTypesetterCreateWithAttributedStringAndOptions(
++    string: CFTypeRef,
++    _options: CFTypeRef,
++) -> CFTypeRef {
++    if string.is_null() {
++        return std::ptr::null();
++    }
++    let class = objc::class::lookup(c"CTTypesetter").expect("installed during bootstrap");
++    // SAFETY: `TypesetterObject` is the registered layout.
++    let object = unsafe { corefoundation::base::allocate::<TypesetterObject>(class) };
++    // SAFETY: retains `string` for the typesetter's lifetime.
++    unsafe { (*object).string = corefoundation::api::CFRetain(string) };
++    object as CFTypeRef
++}
++
++pub unsafe extern "C" fn CTTypesetterCreateLine(
++    typesetter: CFTypeRef,
++    string_range: foundation::geometry::NSRange,
++) -> CFTypeRef {
++    if !is_kind(typesetter, c"CTTypesetter") {
++        return std::ptr::null();
++    }
++    // SAFETY: a typesetter object allocated above.
++    let string = unsafe { (*(typesetter as *const TypesetterObject)).string };
++    if string.is_null() {
++        return std::ptr::null();
+     }
++    let end = match string_range.length {
++        0 => usize::MAX,
++        n => string_range.location.saturating_add(n),
++    };
++    let line = layout_range(string as Id, string_range.location, end);
++    let class = objc::class::lookup(c"CTLine").expect("installed during bootstrap");
++    // SAFETY: `LineObject` is the registered layout.
++    let object = unsafe { corefoundation::base::allocate::<LineObject>(class) };
++    // SAFETY: a fresh allocation.
++    unsafe { (*object).line = Box::into_raw(Box::new(line)) };
++    object as CFTypeRef
+ }
+ 
+ /// `CGFloat CTLineGetOffsetForStringIndex(CTLineRef, CFIndex, CGFloat
+@@ -602,6 +917,30 @@ unsafe extern "C" fn paragraph_dealloc(receiver: Id, _sel: Sel) {
+     objc::arc::finalize(receiver);
+ }
+ 
++unsafe extern "C" fn run_dealloc(receiver: Id, _sel: Sel) {
++    // SAFETY: `run` came from `Arc::into_raw` in `make_run_object`.
++    unsafe {
++        let object = &mut *(receiver as *mut RunObject);
++        if !object.run.is_null() {
++            drop(Arc::from_raw(object.run));
++            object.run = std::ptr::null();
++        }
++    }
++    objc::arc::finalize(receiver);
++}
++
++unsafe extern "C" fn typesetter_dealloc(receiver: Id, _sel: Sel) {
++    // SAFETY: `string` was retained in `CTTypesetterCreateWithAttributedStringAndOptions`.
++    unsafe {
++        let object = &mut *(receiver as *mut TypesetterObject);
++        if !object.string.is_null() {
++            corefoundation::api::CFRelease(object.string);
++            object.string = std::ptr::null();
++        }
++    }
++    objc::arc::finalize(receiver);
++}
++
+ pub(crate) fn install() {
+     let line = corefoundation::base::register(c"CTLine", None, size_of::<LineObject>(), true);
+     line.replace_method(
+@@ -609,6 +948,23 @@ pub(crate) fn install() {
+         line_dealloc as *const c_void,
+         c"v16@0:8",
+     );
++    let run = corefoundation::base::register(c"CTRun", None, size_of::<RunObject>(), true);
++    run.replace_method(
++        objc::sel::get("dealloc"),
++        run_dealloc as *const c_void,
++        c"v16@0:8",
++    );
++    let typesetter = corefoundation::base::register(
++        c"CTTypesetter",
++        None,
++        size_of::<TypesetterObject>(),
++        true,
++    );
++    typesetter.replace_method(
++        objc::sel::get("dealloc"),
++        typesetter_dealloc as *const c_void,
++        c"v16@0:8",
++    );
+     let paragraph = corefoundation::base::register(
+         c"CTParagraphStyle",
+         None,
+@@ -629,12 +985,97 @@ exports::exports! {
+         "CTLineGetTypographicBounds" => CTLineGetTypographicBounds,
+         "CTLineGetTrailingWhitespaceWidth" => CTLineGetTrailingWhitespaceWidth,
+         "CTLineGetGlyphCount" => CTLineGetGlyphCount,
++        "CTLineGetGlyphRuns" => CTLineGetGlyphRuns,
+         "CTLineGetStringRange" => CTLineGetStringRange,
+         "CTLineGetOffsetForStringIndex" => CTLineGetOffsetForStringIndex,
+         "CTLineGetStringIndexForPosition" => CTLineGetStringIndexForPosition,
+         "CTLineGetImageBounds" => CTLineGetImageBounds,
+         "CTLineDraw" => CTLineDraw,
++        "CTRunGetGlyphCount" => CTRunGetGlyphCount,
++        "CTRunGetAttributes" => CTRunGetAttributes,
++        "CTRunGetStatus" => CTRunGetStatus,
++        "CTRunGetGlyphsPtr" => CTRunGetGlyphsPtr,
++        "CTRunGetGlyphs" => CTRunGetGlyphs,
++        "CTRunGetPositionsPtr" => CTRunGetPositionsPtr,
++        "CTRunGetPositions" => CTRunGetPositions,
++        "CTRunGetAdvances" => CTRunGetAdvances,
++        "CTRunGetStringIndicesPtr" => CTRunGetStringIndicesPtr,
++        "CTRunGetStringIndices" => CTRunGetStringIndices,
++        "CTRunGetStringRange" => CTRunGetStringRange,
++        "CTRunGetTypographicBounds" => CTRunGetTypographicBounds,
++        "CTTypesetterCreateWithAttributedStringAndOptions" => CTTypesetterCreateWithAttributedStringAndOptions,
++        "CTTypesetterCreateLine" => CTTypesetterCreateLine,
+         "CTParagraphStyleCreate" => CTParagraphStyleCreate,
+         "CTTextTabCreate" => CTTextTabCreate,
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn typesetter_and_ctrun_expose_glyphs_positions_indices_and_font_attributes() {
++        crate::bootstrap();
++        let text = foundation::string::from_str("Export");
++        let attr_cls = objc::class::lookup(c"NSAttributedString").expect("NSAttributedString");
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let attr = unsafe {
++            let alloc = send0(objc::class::ptr(attr_cls) as Id, objc::sel::get("alloc"));
++            send1(alloc, objc::sel::get("initWithString:"), text)
++        };
++        unsafe {
++            let ts = CTTypesetterCreateWithAttributedStringAndOptions(
++                attr as CFTypeRef,
++                std::ptr::null(),
++            );
++            assert!(!ts.is_null());
++            let line = CTTypesetterCreateLine(
++                ts,
++                foundation::geometry::NSRange {
++                    location: 0,
++                    length: 6,
++                },
++            );
++            assert!(!line.is_null());
++            let runs = CTLineGetGlyphRuns(line);
++            assert!(!runs.is_null());
++            assert_eq!(corefoundation::api::CFArrayGetCount(runs), 1);
++            let run = corefoundation::api::CFArrayGetValueAtIndex(runs, 0);
++            assert_eq!(CTRunGetGlyphCount(run), 6);
++            assert!(!CTRunGetGlyphsPtr(run).is_null());
++            assert!(!CTRunGetPositionsPtr(run).is_null());
++            assert!(!CTRunGetStringIndicesPtr(run).is_null());
++            assert_eq!(
++                CTRunGetStringRange(run),
++                foundation::geometry::NSRange {
++                    location: 0,
++                    length: 6,
++                }
++            );
++            let attrs = CTRunGetAttributes(run);
++            assert!(!attrs.is_null());
++            let font = attribute(attrs, "NSFont");
++            assert!(!font.is_null());
++            let mut asc = 0.0;
++            let width = CTRunGetTypographicBounds(
++                run,
++                foundation::geometry::NSRange {
++                    location: 0,
++                    length: 0,
++                },
++                &mut asc,
++                std::ptr::null_mut(),
++                std::ptr::null_mut(),
++            );
++            assert!(width > 0.0 && asc > 0.0);
++            corefoundation::api::CFRelease(line);
++            corefoundation::api::CFRelease(ts);
++        }
++        objc::arc::release(attr);
++        objc::arc::release(text);
++    }
++}
 diff --git a/crates/appkit/src/event.rs b/crates/appkit/src/event.rs
-index 44ed1219..36ce3a83 100644
+index 44ed1219..7dc6ba69 100644
 --- a/crates/appkit/src/event.rs
 +++ b/crates/appkit/src/event.rs
 @@ -425,6 +425,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
@@ -3066,7 +4194,15 @@ index 44ed1219..36ce3a83 100644
              // A disassociated pointer never leaves: its cursor is frozen where
              // it was, and SDL's integrated position reaching a window edge is
              // not the guest's pointer going anywhere. A guest told it left
-@@ -710,6 +715,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
+@@ -501,6 +506,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
+                         let main = main_window();
+                         resign_main(main);
+                         RESIGNED_MAIN.store(main as usize, std::sync::atomic::Ordering::Release);
++                        window::hide_transient_on_deactivate();
+                     }
+                 }
+             }
+@@ -710,6 +716,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
              x,
              y,
          } => {
@@ -3078,6 +4214,205 @@ index 44ed1219..36ce3a83 100644
              // The point the guest sees: a disassociated pointer's click lands
              // where its cursor froze, not where SDL's integrated position is.
              let (cx, cy) = track_pointer(id, x, y);
+diff --git a/crates/appkit/src/font.rs b/crates/appkit/src/font.rs
+index c333b2ed..f0fbfabd 100644
+--- a/crates/appkit/src/font.rs
++++ b/crates/appkit/src/font.rs
+@@ -178,6 +178,86 @@ unsafe extern "C" fn symbolic_traits(receiver: Id, _sel: Sel) -> u32 {
+     unsafe { coretext::CTFontGetSymbolicTraits(receiver as *const _) }
+ }
+ 
++/// `-[NSFontManager availableFonts]`: every face's PostScript name in the face
++/// database, each once, sorted.
++unsafe extern "C" fn available_fonts(_receiver: Id, _sel: Sel) -> Id {
++    let mut names: Vec<String> = crate::fonts::all_faces()
++        .into_iter()
++        .map(|face| face.postscript)
++        .filter(|name| !name.is_empty())
++        .collect();
++    names.sort_unstable_by_key(|n| n.to_lowercase());
++    names.dedup();
++    let strings: Vec<Id> = names
++        .iter()
++        .map(|n| foundation::string::from_str(n))
++        .collect();
++    autoreleased_array(&strings)
++}
++
++/// `-[NSFontManager traitsOfFont:]`, returning `NSFontTraitMask`.
++unsafe extern "C" fn traits_of_font(_receiver: Id, _sel: Sel, font: Id) -> usize {
++    if font.is_null() {
++        return 0;
++    }
++    const NS_ITALIC: usize = 1;
++    const NS_BOLD: usize = 2;
++    const NS_UNBOLD: usize = 4;
++    const NS_FIXED_PITCH: usize = 0x400;
++    const NS_UNITALIC: usize = 0x0100_0000;
++    let sym = unsafe { coretext::CTFontGetSymbolicTraits(font as *const _) };
++    let mut mask = 0usize;
++    if (sym & 1) != 0 {
++        mask |= NS_ITALIC;
++    } else {
++        mask |= NS_UNITALIC;
++    }
++    if (sym & 2) != 0 {
++        mask |= NS_BOLD;
++    } else {
++        mask |= NS_UNBOLD;
++    }
++    if (sym & (1 << 10)) != 0 {
++        mask |= NS_FIXED_PITCH;
++    }
++    mask
++}
++
++/// `-[NSFontManager weightOfFont:]`, on AppKit's 0-15 scale (5 regular, 9 bold).
++unsafe extern "C" fn weight_of_font(_receiver: Id, _sel: Sel, font: Id) -> isize {
++    if font.is_null() {
++        return 5;
++    }
++    let sym = unsafe { coretext::CTFontGetSymbolicTraits(font as *const _) };
++    if (sym & 2) != 0 { 9 } else { 5 }
++}
++
++/// `-[NSFontManager convertFont:toSize:]`.
++unsafe extern "C" fn convert_font_to_size(_receiver: Id, _sel: Sel, font: Id, size: f64) -> Id {
++    if font.is_null() {
++        return std::ptr::null_mut();
++    }
++    let copy = unsafe {
++        coretext::CTFontCreateCopyWithAttributes(
++            font as *const _,
++            size,
++            std::ptr::null(),
++            std::ptr::null(),
++        )
++    };
++    unsafe { autorelease(copy) }
++}
++
++/// `-[NSFontManager convertFont:toHaveTrait:]` / `convertFont:toNotHaveTrait:`.
++unsafe extern "C" fn convert_font_passthrough(
++    _receiver: Id,
++    _sel: Sel,
++    font: Id,
++    _trait_mask: usize,
++) -> Id {
++    font
++}
++
+ /// `-[NSFontManager availableFontFamilies]`: every family the face database
+ /// holds, each once, sorted as AppKit's is.
+ unsafe extern "C" fn available_font_families(_receiver: Id, _sel: Sel) -> Id {
+@@ -307,6 +387,33 @@ unsafe extern "C" fn font_point_size(receiver: Id, _sel: Sel) -> f64 {
+     unsafe { coretext::CTFontGetSize(receiver as *const _) }
+ }
+ 
++unsafe extern "C" fn font_with_size(receiver: Id, _sel: Sel, size: f64) -> Id {
++    if receiver.is_null() {
++        return std::ptr::null_mut();
++    }
++    let copy = unsafe {
++        coretext::CTFontCreateCopyWithAttributes(
++            receiver as *const _,
++            size,
++            std::ptr::null(),
++            std::ptr::null(),
++        )
++    };
++    unsafe { autorelease(copy) }
++}
++
++unsafe extern "C" fn font_self(receiver: Id, _sel: Sel) -> Id {
++    receiver
++}
++
++unsafe extern "C" fn covered_character_set(receiver: Id, _sel: Sel) -> Id {
++    if receiver.is_null() {
++        return std::ptr::null_mut();
++    }
++    let set = unsafe { coretext::CTFontCopyCharacterSet(receiver as *const _) };
++    unsafe { autorelease(set) }
++}
++
+ /// `NSFont`'s metrics, which are CoreText's with AppKit's sign for the
+ /// descender: below the baseline is negative.
+ unsafe extern "C" fn ascender(receiver: Id, _sel: Sel) -> f64 {
+@@ -395,6 +502,10 @@ pub(crate) fn install() {
+         "fontDescriptorByAddingAttributes:" => descriptor_adding, c"@24@0:8@16";
+         "fontDescriptor" => font_descriptor, c"@16@0:8";
+         "symbolicTraits" => symbolic_traits, c"I16@0:8";
++        "fontWithSize:" => font_with_size, c"@24@0:8d16";
++        "screenFont" => font_self, c"@16@0:8";
++        "printerFont" => font_self, c"@16@0:8";
++        "coveredCharacterSet" => covered_character_set, c"@16@0:8";
+     });
+ 
+     let class = objc::class::lookup(c"NSFont").expect("declared before its methods");
+@@ -432,8 +543,14 @@ pub(crate) fn install() {
+         "setFontMenu:" => set_font_menu, c"v24@0:8@16";
+         "fontMenu:" => font_menu, c"@20@0:8c16";
+         "fontWithFamily:traits:weight:size:" => font_with_family, c"@48@0:8@16Q24q32d40";
++        "availableFonts" => available_fonts, c"@16@0:8";
+         "availableFontFamilies" => available_font_families, c"@16@0:8";
+         "availableMembersOfFontFamily:" => available_members_of_font_family, c"@24@0:8@16";
++        "traitsOfFont:" => traits_of_font, c"Q24@0:8@16";
++        "weightOfFont:" => weight_of_font, c"q24@0:8@16";
++        "convertFont:toSize:" => convert_font_to_size, c"@32@0:8@16d24";
++        "convertFont:toHaveTrait:" => convert_font_passthrough, c"@32@0:8@16Q24";
++        "convertFont:toNotHaveTrait:" => convert_font_passthrough, c"@32@0:8@16Q24";
+         "setSelectedFont:isMultiple:" => set_selected_font, c"v28@0:8@16c24";
+         "selectedFont" => crate::props::get_object, c"@16@0:8";
+         "isMultiple" => crate::props::get_bool, c"c16@0:8";
+@@ -518,4 +635,47 @@ mod tests {
+             assert_eq!(size(receiver, selector, usize::MAX), fallback);
+         }
+     }
++
++    #[test]
++    fn font_manager_available_fonts_traits_and_font_helpers_dispatch_through_objc() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let mgr_cls =
++            objc::class::ptr(objc::class::lookup(c"NSFontManager").unwrap()) as Id;
++        let font_cls = objc::class::ptr(objc::class::lookup(c"NSFont").unwrap()) as Id;
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_f64: unsafe extern "C" fn(Id, Sel, f64) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let get_f64: unsafe extern "C" fn(Id, Sel) -> f64 =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_obj_f64: unsafe extern "C" fn(Id, Sel, Id, f64) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_obj_usize: unsafe extern "C" fn(Id, Sel, Id) -> usize =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_obj_isize: unsafe extern "C" fn(Id, Sel, Id) -> isize =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe {
++            let mgr = send0(mgr_cls, objc::sel::get("sharedFontManager"));
++            assert!(!mgr.is_null());
++            let fonts = send0(mgr, objc::sel::get("availableFonts"));
++            assert!(!fonts.is_null());
++
++            let f = send_f64(font_cls, objc::sel::get("systemFontOfSize:"), 14.0);
++            assert!(!f.is_null());
++            assert_eq!(send0(f, objc::sel::get("screenFont")), f);
++            assert_eq!(send0(f, objc::sel::get("printerFont")), f);
++            let bigger = send_f64(f, objc::sel::get("fontWithSize:"), 20.0);
++            assert!(!bigger.is_null());
++            assert_eq!(get_f64(bigger, objc::sel::get("pointSize")), 20.0);
++            let converted = send_obj_f64(mgr, objc::sel::get("convertFont:toSize:"), f, 18.0);
++            assert!(!converted.is_null());
++            assert_eq!(get_f64(converted, objc::sel::get("pointSize")), 18.0);
++            let _traits = send_obj_usize(mgr, objc::sel::get("traitsOfFont:"), f);
++            assert!(send_obj_isize(mgr, objc::sel::get("weightOfFont:"), f) >= 5);
++            let charset = send0(f, objc::sel::get("coveredCharacterSet"));
++            assert!(!charset.is_null());
++        }
++        objc::arc::pool_pop(pool);
++    }
+ }
 diff --git a/crates/appkit/src/graphics.rs b/crates/appkit/src/graphics.rs
 index 77c23d3c..c23fab39 100644
 --- a/crates/appkit/src/graphics.rs
@@ -3879,6 +5214,224 @@ index 77c23d3c..c23fab39 100644
 +        }
 +    }
  }
+diff --git a/crates/appkit/src/input_context.rs b/crates/appkit/src/input_context.rs
+index 5370b5a7..bc91ef5a 100644
+--- a/crates/appkit/src/input_context.rs
++++ b/crates/appkit/src/input_context.rs
+@@ -1,8 +1,17 @@
++use std::collections::HashMap;
++use std::sync::{LazyLock, Mutex};
++
+ use objc::object::Id;
+ use objc::sel::Sel;
+ 
+ use crate::define::{class_methods, methods};
+ 
++/// Explicit client objects attached via `-[NSTextInputContext initWithClient:]`,
++/// keyed by context pointer. Unretained (matching AppKit's non-retaining
++/// `client` reference) and cleared in `-dealloc`.
++static CLIENTS: LazyLock<Mutex<HashMap<usize, usize>>> =
++    LazyLock::new(|| Mutex::new(HashMap::new()));
++
+ /// The process's one context, made on first use.
+ ///
+ /// Apple makes one per client view; one shared object is indistinguishable to a
+@@ -26,6 +35,42 @@ fn focused_client() -> Id {
+     }
+ }
+ 
++/// The client attached to `receiver`, or the focused responder for the shared
++/// context.
++fn client_of(receiver: Id) -> Id {
++    if !receiver.is_null()
++        && let Some(&client) = CLIENTS
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .get(&(receiver as usize))
++    {
++        return client as Id;
++    }
++    focused_client()
++}
++
++/// `-[NSTextInputContext initWithClient:]`.
++unsafe extern "C" fn init_with_client(receiver: Id, _sel: Sel, client: Id) -> Id {
++    if receiver.is_null() {
++        return std::ptr::null_mut();
++    }
++    CLIENTS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .insert(receiver as usize, client as usize);
++    receiver
++}
++
++unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
++    if !receiver.is_null() {
++        CLIENTS
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .remove(&(receiver as usize));
++        objc::arc::finalize(receiver);
++    }
++}
++
+ /// `+[NSTextInputContext currentInputContext]`.
+ ///
+ /// Nil when nothing focused takes text, as Apple's is: a program asks this to
+@@ -38,9 +83,14 @@ unsafe extern "C" fn current_input_context(_class: Id, _sel: Sel) -> Id {
+     }
+ }
+ 
++/// `+[NSTextInputContext localizedNameForInputSource:]`.
++unsafe extern "C" fn localized_name_for_input_source(_class: Id, _sel: Sel, source: Id) -> Id {
++    source
++}
++
+ /// `-client`: the view text is going to.
+-unsafe extern "C" fn client(_receiver: Id, _sel: Sel) -> Id {
+-    focused_client()
++unsafe extern "C" fn client(receiver: Id, _sel: Sel) -> Id {
++    client_of(receiver)
+ }
+ 
+ /// `-discardMarkedText`, `-invalidateCharacterCoordinates`, `-activate` and
+@@ -48,6 +98,18 @@ unsafe extern "C" fn client(_receiver: Id, _sel: Sel) -> Id {
+ /// area follows the first responder from [`crate::window`] already.
+ unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
+ 
++unsafe extern "C" fn ignored_one(_receiver: Id, _sel: Sel, _arg: Id) {}
++
++unsafe extern "C" fn accepts_glyph_info(_receiver: Id, _sel: Sel) -> u8 {
++    0
++}
++
++unsafe extern "C" fn set_accepts_glyph_info(_receiver: Id, _sel: Sel, _flag: u8) {}
++
++unsafe extern "C" fn allowed_input_source_locales(_receiver: Id, _sel: Sel) -> Id {
++    std::ptr::null_mut()
++}
++
+ /// `-[NSView inputContext]`: the context, for a view that takes text.
+ unsafe extern "C" fn view_input_context(receiver: Id, _sel: Sel) -> Id {
+     match crate::text::is_input_client(receiver) {
+@@ -58,15 +120,24 @@ unsafe extern "C" fn view_input_context(receiver: Id, _sel: Sel) -> Id {
+ 
+ /// `-handleEvent:`: a key event goes to the client's `-interpretKeyEvents:`,
+ /// which is where a composition would start; anything else is not consumed.
+-unsafe extern "C" fn handle_event(_receiver: Id, _sel: Sel, event: Id) -> u8 {
+-    let client = focused_client();
++unsafe extern "C" fn handle_event(receiver: Id, _sel: Sel, event: Id) -> u8 {
++    let client = client_of(receiver);
++    if client.is_null() || event.is_null() {
++        return 0;
++    }
+     // SAFETY: `NSEventType (id, SEL)`.
+     let kind = unsafe {
+         let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc::msg::entry());
+         f(event, objc::sel::get("type"))
+     };
+     // `NSEventTypeKeyDown`.
+-    if client.is_null() || kind != 10 {
++    if kind != 10 {
++        return 0;
++    }
++    let interpret_sel = objc::sel::get("interpretKeyEvents:");
++    let responds = unsafe { objc::object::class_of(client) }
++        .is_some_and(|c| c.method(interpret_sel).is_some());
++    if !responds {
+         return 0;
+     }
+     let class = objc::class::lookup(c"NSArray").expect("NSArray");
+@@ -79,7 +150,7 @@ unsafe extern "C" fn handle_event(_receiver: Id, _sel: Sel, event: Id) -> u8 {
+             event,
+         );
+         let interpret: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+-        interpret(client, objc::sel::get("interpretKeyEvents:"), events);
++        interpret(client, interpret_sel, events);
+     }
+     1
+ }
+@@ -89,18 +160,42 @@ unsafe extern "C" fn selected_keyboard_input_source(_receiver: Id, _sel: Sel) ->
+     foundation::notification::name_object(crate::textinput::SOURCE_ID) as Id
+ }
+ 
++/// `-keyboardInputSources`: the single input source this host reports.
++unsafe extern "C" fn keyboard_input_sources(receiver: Id, sel: Sel) -> Id {
++    let source = unsafe { selected_keyboard_input_source(receiver, sel) };
++    let class = objc::class::lookup(c"NSArray").expect("NSArray");
++    // SAFETY: `+[NSArray arrayWithObject:]` returns an autoreleased array.
++    unsafe {
++        let with: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc::msg::entry());
++        with(
++            objc::class::ptr(class) as Id,
++            objc::sel::get("arrayWithObject:"),
++            source,
++        )
++    }
++}
++
+ pub(crate) fn install() {
+     let class = objc::class::lookup(c"NSTextInputContext").expect("declared before its methods");
+     class_methods!(class, {
+         "currentInputContext" => current_input_context, c"@16@0:8";
++        "localizedNameForInputSource:" => localized_name_for_input_source, c"@24@0:8@16";
+     });
+     methods!(class, {
++        "initWithClient:" => init_with_client, c"@24@0:8@16";
++        "dealloc" => dealloc, c"v16@0:8";
+         "client" => client, c"@16@0:8";
+         "discardMarkedText" => ignored, c"v16@0:8";
+         "invalidateCharacterCoordinates" => ignored, c"v16@0:8";
+         "activate" => ignored, c"v16@0:8";
+         "deactivate" => ignored, c"v16@0:8";
++        "acceptsGlyphInfo" => accepts_glyph_info, c"c16@0:8";
++        "setAcceptsGlyphInfo:" => set_accepts_glyph_info, c"v20@0:8c16";
++        "allowedInputSourceLocales" => allowed_input_source_locales, c"@16@0:8";
++        "setAllowedInputSourceLocales:" => ignored_one, c"v24@0:8@16";
++        "keyboardInputSources" => keyboard_input_sources, c"@16@0:8";
+         "selectedKeyboardInputSource" => selected_keyboard_input_source, c"@16@0:8";
++        "setSelectedKeyboardInputSource:" => ignored_one, c"v24@0:8@16";
+         "handleEvent:" => handle_event, c"c24@0:8@16";
+     });
+     let view = objc::class::lookup(c"NSView").expect("declared before its methods");
+@@ -108,3 +203,36 @@ pub(crate) fn install() {
+         "inputContext" => view_input_context, c"@16@0:8";
+     });
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn text_input_context_init_with_client_remembers_and_clears_client() {
++        crate::bootstrap();
++        let ctx_cls = objc::class::lookup(c"NSTextInputContext").expect("NSTextInputContext");
++        let obj_cls = objc::class::lookup(c"NSObject").expect("NSObject");
++        let dummy_client = objc::object::create_instance(obj_cls, 0);
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let ctx = unsafe {
++            let alloc = send0(objc::class::ptr(ctx_cls) as Id, objc::sel::get("alloc"));
++            send1(alloc, objc::sel::get("initWithClient:"), dummy_client)
++        };
++        assert!(!ctx.is_null());
++        assert_eq!(unsafe { send0(ctx, objc::sel::get("client")) }, dummy_client);
++        let ctx_addr = ctx as usize;
++        objc::arc::release(ctx);
++        assert!(
++            !CLIENTS
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .contains_key(&ctx_addr),
++            "dealloc must remove the client mapping"
++        );
++        objc::arc::release(dummy_client);
++    }
++}
 diff --git a/crates/appkit/src/launchservices.rs b/crates/appkit/src/launchservices.rs
 index 81cb1bc6..c10107d1 100644
 --- a/crates/appkit/src/launchservices.rs
@@ -3909,10 +5462,18 @@ index 81cb1bc6..c10107d1 100644
          "LSOpenFromURLSpec" => LSOpenFromURLSpec,
      }
 diff --git a/crates/appkit/src/layer.rs b/crates/appkit/src/layer.rs
-index 62a78329..245e59be 100644
+index 62a78329..504de6ab 100644
 --- a/crates/appkit/src/layer.rs
 +++ b/crates/appkit/src/layer.rs
-@@ -45,6 +45,7 @@ struct MetalLayer {
+@@ -29,6 +29,7 @@ pub struct Layer {
+     /// program that builds a mask layer, hands it over and drops its own
+     /// reference expects the layer it set to still be there.
+     mask: Id,
++    z_position: f64,
+     opaque: u8,
+     needs_display: u8,
+     needs_layout: u8,
+@@ -45,6 +46,7 @@ struct MetalLayer {
      pixel_format: u64,
      /// Set on the guest's render thread and read by the compositor's capture.
      drawable_size: DrawableSize,
@@ -3920,7 +5481,15 @@ index 62a78329..245e59be 100644
      framebuffer_only: u8,
      display_sync_enabled: u8,
      /// The inverse of `-allowsNextDrawableTimeout`, so that a layer made with
-@@ -128,6 +129,7 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
+@@ -107,6 +109,7 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
+     };
+     let layer = layer_of(object);
+     layer.contents_scale = 1.0;
++    layer.z_position = 0.0;
+     layer.view = std::ptr::null_mut();
+     layer.delegate = std::ptr::null_mut();
+     layer.bounds = NSRect::default();
+@@ -128,6 +131,7 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
          // opt into alpha through -setOpaque: and the presenter must honor it.
          metal.layer.opaque = 1;
          metal.pixel_format = 80; // MTLPixelFormatBGRA8Unorm
@@ -3928,7 +5497,7 @@ index 62a78329..245e59be 100644
          metal.framebuffer_only = 1;
          metal.display_sync_enabled = 1;
      }
-@@ -222,6 +224,12 @@ pub(crate) fn set_masks_to_bounds_of(layer: Id, masks: bool) {
+@@ -222,6 +226,12 @@ pub(crate) fn set_masks_to_bounds_of(layer: Id, masks: bool) {
      }
  }
  
@@ -3941,7 +5510,7 @@ index 62a78329..245e59be 100644
  /// A layer's `-contentsScale`, one for something that is not a layer.
  pub(crate) fn contents_scale_of(layer: Id) -> f64 {
      match is_layer(layer) {
-@@ -660,6 +668,29 @@ unsafe extern "C" fn allows_next_drawable_timeout(receiver: Id, _sel: Sel) -> u8
+@@ -660,6 +670,169 @@ unsafe extern "C" fn allows_next_drawable_timeout(receiver: Id, _sel: Sel) -> u8
      u8::from(metal_layer_of(receiver).no_next_drawable_timeout == 0)
  }
  
@@ -3968,18 +5537,176 @@ index 62a78329..245e59be 100644
 +    std::ptr::null_mut()
 +}
 +
++unsafe extern "C" fn hdr10_metadata_with_display_info(
++    _class: Id,
++    _sel: Sel,
++    _display_info: Id,
++    _content_info: Id,
++    _scale: f32,
++) -> Id {
++    std::ptr::null_mut()
++}
++
++unsafe extern "C" fn z_position(receiver: Id, _sel: Sel) -> f64 {
++    layer_of(receiver).z_position
++}
++
++unsafe extern "C" fn set_z_position(receiver: Id, _sel: Sel, value: f64) {
++    layer_of(receiver).z_position = value;
++}
++
++unsafe extern "C" fn wants_edr(_receiver: Id, _sel: Sel) -> u8 {
++    0
++}
++
++#[derive(Default)]
++struct TransactionState {
++    depth: usize,
++    completion_block: usize,
++    commit_handlers: Vec<(u64, usize)>,
++}
++
++thread_local! {
++    static TRANSACTION: std::cell::RefCell<TransactionState> =
++        std::cell::RefCell::new(TransactionState::default());
++}
++
++unsafe fn invoke_and_release_block(block: Id) {
++    if block.is_null() {
++        return;
++    }
++    if let Some(invoke) = unsafe { crate::animation::invoke(block) } {
++        let f: unsafe extern "C" fn(Id) = unsafe { std::mem::transmute(invoke) };
++        unsafe { f(block) };
++    }
++    objc::block::release(block);
++}
++
++fn drain_transaction_callbacks() {
++    let (mut handlers, completion) = TRANSACTION.with_borrow_mut(|state| {
++        let handlers = std::mem::take(&mut state.commit_handlers);
++        let completion = std::mem::take(&mut state.completion_block);
++        (handlers, completion)
++    });
++    handlers.sort_by_key(|(phase, _)| *phase);
++    for (_, block) in handlers {
++        unsafe { invoke_and_release_block(block as Id) };
++    }
++    if completion != 0 {
++        unsafe { invoke_and_release_block(completion as Id) };
++    }
++}
++
++unsafe extern "C" fn catransaction_begin(_class: Id, _sel: Sel) {
++    TRANSACTION.with_borrow_mut(|state| {
++        state.depth += 1;
++    });
++}
++
++unsafe extern "C" fn catransaction_commit(_class: Id, _sel: Sel) {
++    let should_drain = TRANSACTION.with_borrow_mut(|state| {
++        state.depth = state.depth.saturating_sub(1);
++        state.depth == 0
++    });
++    if should_drain {
++        drain_transaction_callbacks();
++    }
++}
++
++unsafe extern "C" fn catransaction_flush(_class: Id, _sel: Sel) {
++    drain_transaction_callbacks();
++}
++
++unsafe extern "C" fn catransaction_noop(_class: Id, _sel: Sel) {}
++unsafe extern "C" fn catransaction_set_bool(_class: Id, _sel: Sel, _v: u8) {}
++unsafe extern "C" fn catransaction_bool(_class: Id, _sel: Sel) -> u8 {
++    0
++}
++unsafe extern "C" fn catransaction_set_double(_class: Id, _sel: Sel, _v: f64) {}
++unsafe extern "C" fn catransaction_double(_class: Id, _sel: Sel) -> f64 {
++    0.25
++}
++unsafe extern "C" fn catransaction_set_obj(_class: Id, _sel: Sel, _v: Id) {}
++unsafe extern "C" fn catransaction_completion_block(_class: Id, _sel: Sel) -> Id {
++    TRANSACTION.with_borrow(|state| state.completion_block as Id)
++}
++unsafe extern "C" fn catransaction_set_completion_block(_class: Id, _sel: Sel, block: Id) {
++    let copied = if block.is_null() {
++        0
++    } else {
++        objc::block::copy(block) as usize
++    };
++    let (old, immediate) = TRANSACTION.with_borrow_mut(|state| {
++        if state.depth == 0 {
++            (std::mem::take(&mut state.completion_block), true)
++        } else {
++            (std::mem::replace(&mut state.completion_block, copied), false)
++        }
++    });
++    if old != 0 {
++        objc::block::release(old as Id);
++    }
++    if immediate && copied != 0 {
++        unsafe { invoke_and_release_block(copied as Id) };
++    }
++}
++unsafe extern "C" fn catransaction_add_commit_handler(
++    _class: Id,
++    _sel: Sel,
++    block: Id,
++    phase: u64,
++) {
++    if block.is_null() {
++        return;
++    }
++    let copied = objc::block::copy(block);
++    let immediate = TRANSACTION.with_borrow_mut(|state| {
++        if state.depth == 0 {
++            true
++        } else {
++            state.commit_handlers.push((phase, copied as usize));
++            false
++        }
++    });
++    if immediate {
++        unsafe { invoke_and_release_block(copied) };
++    }
++}
++unsafe extern "C" fn catransaction_set_val_for_key(_class: Id, _sel: Sel, _v: Id, _k: Id) {}
++unsafe extern "C" fn catransaction_val_for_key(_class: Id, _sel: Sel, _k: Id) -> Id {
++    std::ptr::null_mut()
++}
++
  pub(crate) fn install() {
      let class = objc::class::lookup(c"CALayer").expect("declared before its methods");
      class_methods!(class, {
-@@ -670,6 +701,7 @@ pub(crate) fn install() {
+@@ -668,8 +841,11 @@ pub(crate) fn install() {
+     methods!(class, {
+         "contentsScale" => contents_scale, c"d16@0:8";
          "setContentsScale:" => set_contents_scale, c"v24@0:8d16";
++        "zPosition" => z_position, c"d16@0:8";
++        "setZPosition:" => set_z_position, c"v24@0:8d16";
          "setOpaque:" => set_opaque, c"v20@0:8c16";
          "isOpaque" => is_opaque, c"c16@0:8";
 +        "opaque" => is_opaque, c"c16@0:8";
          "bounds" => bounds, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
          "setBounds:" => set_bounds, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
          "mask" => mask, c"@16@0:8";
-@@ -710,14 +742,25 @@ pub(crate) fn install() {
+@@ -695,6 +871,13 @@ pub(crate) fn install() {
+         "setMagnificationFilter:" => ignore_object, c"v24@0:8@16";
+         "setMinificationFilter:" => ignore_object, c"v24@0:8@16";
+         "setDrawsAsynchronously:" => ignore_flag, c"v20@0:8c16";
++        // FIXME (ACCURACY): presentation is SDR only. Chromium sets this on
++        // plain CALayers during software/CA compositing, and SDL sets it on
++        // CAMetalLayer swapchains.
++        "wantsExtendedDynamicRangeContent" => wants_edr, c"c16@0:8";
++        "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
++        "preventsCapture" => wants_edr, c"c16@0:8";
++        "setPreventsCapture:" => ignore_flag, c"v20@0:8c16";
+     });
+     let metal = objc::class::lookup(c"CAMetalLayer").expect("declared before its methods");
+     methods!(metal, {
+@@ -710,14 +893,43 @@ pub(crate) fn install() {
          "displaySyncEnabled" => display_sync_enabled, c"c16@0:8";
          "setAllowsNextDrawableTimeout:" => set_allows_next_drawable_timeout, c"v20@0:8c16";
          "allowsNextDrawableTimeout" => allows_next_drawable_timeout, c"c16@0:8";
@@ -3990,22 +5717,43 @@ index 62a78329..245e59be 100644
          "setPresentsWithTransaction:" => ignore_flag, c"v20@0:8c16";
 +        "colorspace" => nil_object, c"^{CGColorSpace=}16@0:8";
          "setColorspace:" => ignore_object, c"v24@0:8^{CGColorSpace=}16";
+-        // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
+-        // swapchain, and to YES only for an HDR composition it asked for.
+-        "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
 +        "EDRMetadata" => nil_object, c"@16@0:8";
 +        "setEDRMetadata:" => ignore_object, c"v24@0:8@16";
-         // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
-         // swapchain, and to YES only for an HDR composition it asked for.
-         "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
      });
 +    if let Some(edr) = objc::class::lookup(c"CAEDRMetadata") {
 +        class_methods!(edr, {
 +            "HDR10MetadataWithMinLuminance:maxLuminance:opticalOutputScale:" => hdr10_metadata, c"@28@0:8f16f20f24";
++            "HDR10MetadataWithDisplayInfo:contentInfo:opticalOutputScale:" => hdr10_metadata_with_display_info, c"@36@0:8@16@24f32";
 +            "HLGMetadata" => nil_object, c"@16@0:8";
++        });
++    }
++    if let Some(tx) = objc::class::lookup(c"CATransaction") {
++        class_methods!(tx, {
++            "begin" => catransaction_begin, c"v16@0:8";
++            "commit" => catransaction_commit, c"v16@0:8";
++            "flush" => catransaction_flush, c"v16@0:8";
++            "lock" => catransaction_noop, c"v16@0:8";
++            "unlock" => catransaction_noop, c"v16@0:8";
++            "disableActions" => catransaction_bool, c"c16@0:8";
++            "setDisableActions:" => catransaction_set_bool, c"v20@0:8c16";
++            "animationDuration" => catransaction_double, c"d16@0:8";
++            "setAnimationDuration:" => catransaction_set_double, c"v24@0:8d16";
++            "completionBlock" => catransaction_completion_block, c"@?16@0:8";
++            "setCompletionBlock:" => catransaction_set_completion_block, c"v24@0:8@?16";
++            "addCommitHandler:forPhase:" => catransaction_add_commit_handler, c"v32@0:8@?16Q24";
++            "animationTimingFunction" => nil_object, c"@16@0:8";
++            "setAnimationTimingFunction:" => catransaction_set_obj, c"v24@0:8@16";
++            "valueForKey:" => catransaction_val_for_key, c"@24@0:8@16";
++            "setValue:forKey:" => catransaction_set_val_for_key, c"v32@0:8@16@24";
 +        });
 +    }
  }
  
  unsafe extern "C" fn ignore_object(_receiver: Id, _sel: Sel, _value: Id) {}
-@@ -1009,4 +1052,66 @@ mod tests {
+@@ -1009,4 +1221,184 @@ mod tests {
          // SAFETY: as the caller's.
          unsafe { delegate(layer, objc::sel::get("delegate")) }
      }
@@ -4070,6 +5818,124 @@ index 62a78329..245e59be 100644
 +            );
 +        }
 +        assert_eq!(get_flag(plain, "needsDisplay"), 1);
++    }
++
++    #[test]
++    fn catransaction_and_layer_z_position_round_trip_through_objc_dispatch() {
++        crate::bootstrap();
++        let l = layer();
++        let get_z: unsafe extern "C" fn(Id, Sel) -> f64 =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let set_z: unsafe extern "C" fn(Id, Sel, f64) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe {
++            assert_eq!(get_z(l, objc::sel::get("zPosition")), 0.0);
++            set_z(l, objc::sel::get("setZPosition:"), 42.5);
++            assert_eq!(get_z(l, objc::sel::get("zPosition")), 42.5);
++        }
++
++        let tx_cls = objc::class::ptr(objc::class::lookup(c"CATransaction").expect("CATransaction")) as Id;
++        let call_void: unsafe extern "C" fn(Id, Sel) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let set_bool: unsafe extern "C" fn(Id, Sel, u8) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let get_f64: unsafe extern "C" fn(Id, Sel) -> f64 =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe {
++            call_void(tx_cls, objc::sel::get("begin"));
++            set_bool(tx_cls, objc::sel::get("setDisableActions:"), 1);
++            assert_eq!(get_f64(tx_cls, objc::sel::get("animationDuration")), 0.25);
++            call_void(tx_cls, objc::sel::get("commit"));
++        }
++    }
++
++    #[test]
++    fn plain_calayer_accepts_edr_and_catransaction_runs_commit_handlers_on_commit() {
++        crate::bootstrap();
++        let l = layer();
++        let set_bool: unsafe extern "C" fn(Id, Sel, u8) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let get_bool: unsafe extern "C" fn(Id, Sel) -> u8 =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe {
++            set_bool(l, objc::sel::get("setWantsExtendedDynamicRangeContent:"), 1);
++            assert_eq!(
++                get_bool(l, objc::sel::get("wantsExtendedDynamicRangeContent")),
++                0
++            );
++            set_bool(l, objc::sel::get("setPreventsCapture:"), 1);
++            assert_eq!(get_bool(l, objc::sel::get("preventsCapture")), 0);
++        }
++
++        use std::ffi::c_void;
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        static ORDER: AtomicUsize = AtomicUsize::new(0);
++        #[repr(C)]
++        struct Descriptor {
++            reserved: u64,
++            size: u64,
++        }
++        #[repr(C)]
++        struct GlobalBlock {
++            isa: *const c_void,
++            flags: i32,
++            reserved: i32,
++            invoke: *const c_void,
++            descriptor: *const Descriptor,
++        }
++        unsafe extern "C" fn phase_one(_block: Id) {
++            let prev = ORDER.fetch_add(1, Ordering::SeqCst);
++            assert_eq!(prev, 0, "phase 1 must run before phase 2");
++        }
++        unsafe extern "C" fn phase_two(_block: Id) {
++            let prev = ORDER.fetch_add(10, Ordering::SeqCst);
++            assert_eq!(prev, 1, "phase 2 must run after phase 1");
++        }
++        static DESC: Descriptor = Descriptor {
++            reserved: 0,
++            size: std::mem::size_of::<GlobalBlock>() as u64,
++        };
++        let isa = objc::class::ptr(
++            objc::class::lookup(c"__NSGlobalBlock__").expect("__NSGlobalBlock__"),
++        ) as *const c_void;
++        let b1 = GlobalBlock {
++            isa,
++            flags: 1 << 28,
++            reserved: 0,
++            invoke: phase_one as *const c_void,
++            descriptor: &DESC,
++        };
++        let b2 = GlobalBlock {
++            isa,
++            flags: 1 << 28,
++            reserved: 0,
++            invoke: phase_two as *const c_void,
++            descriptor: &DESC,
++        };
++        let tx_cls =
++            objc::class::ptr(objc::class::lookup(c"CATransaction").expect("CATransaction")) as Id;
++        let call_void: unsafe extern "C" fn(Id, Sel) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let add_handler: unsafe extern "C" fn(Id, Sel, Id, u64) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe {
++            call_void(tx_cls, objc::sel::get("begin"));
++            add_handler(
++                tx_cls,
++                objc::sel::get("addCommitHandler:forPhase:"),
++                (&b2 as *const GlobalBlock) as Id,
++                2,
++            );
++            add_handler(
++                tx_cls,
++                objc::sel::get("addCommitHandler:forPhase:"),
++                (&b1 as *const GlobalBlock) as Id,
++                1,
++            );
++            assert_eq!(ORDER.load(Ordering::SeqCst), 0);
++            call_void(tx_cls, objc::sel::get("commit"));
++        }
++        assert_eq!(ORDER.load(Ordering::SeqCst), 11);
 +    }
  }
 diff --git a/crates/appkit/src/lib.rs b/crates/appkit/src/lib.rs
@@ -5622,7 +7488,7 @@ index 978f00ea..1c2f11fd 100644
      // dictionary's retain is the only one that matters. Mixing an owned value
      // in with autoreleased ones is how a leak or a double release gets written.
 diff --git a/crates/appkit/src/view.rs b/crates/appkit/src/view.rs
-index 221c3265..6a4e37fc 100644
+index 221c3265..ee071d82 100644
 --- a/crates/appkit/src/view.rs
 +++ b/crates/appkit/src/view.rs
 @@ -65,6 +65,9 @@ const WANTS_LAYER: usize = 1;
@@ -5635,7 +7501,30 @@ index 221c3265..6a4e37fc 100644
  
  /// The bits of [`View::posts`].
  const POSTS_FRAME: usize = 1;
-@@ -470,6 +473,34 @@ pub(crate) fn surface_poll_visits_for_test() -> usize {
+@@ -431,7 +434,7 @@ fn poll_metal_surface_publications() {
+             continue;
+         }
+         let layer = view_of(view).layer;
+-        if layer.is_null() || !crate::layer::is_metal(layer) {
++        if layer.is_null() {
+             continue;
+         }
+         #[cfg(test)]
+@@ -449,7 +452,12 @@ fn poll_metal_surface_publications() {
+                 width: i64::from(frame.window_width),
+                 height: i64::from(frame.window_height),
+             };
+-            if crate::coreanimation::metal_surface_publication_changed(view, rect, viewport) {
++            let dirty = if crate::layer::is_metal(layer) {
++                crate::coreanimation::metal_surface_publication_changed(view, rect, viewport)
++            } else {
++                !crate::coreanimation::surface_contents_damage(view, rect, viewport).is_empty()
++            };
++            if dirty {
+                 crate::coreanimation::changed(layer);
+             }
+         }
+@@ -470,6 +478,34 @@ pub(crate) fn surface_poll_visits_for_test() -> usize {
      METAL_SURFACE_POLL_VISITS.load(std::sync::atomic::Ordering::Relaxed)
  }
  
@@ -5670,7 +7559,28 @@ index 221c3265..6a4e37fc 100644
  fn capture_surface_poll_owners(window: sdl3::Window) {
      let mut owners = Vec::new();
      if crate::coreanimation::has_surface_publications() {
-@@ -1043,6 +1074,11 @@ fn visit_metal_scene(
+@@ -484,11 +520,15 @@ fn capture_surface_poll_owners(window: sdl3::Window) {
+                     return;
+                 }
+                 let layer = view_of(view).layer;
+-                if !layer.is_null()
+-                    && crate::layer::is_metal(layer)
+-                    && crate::coreanimation::metal_subtree_has_surface(layer)
+-                {
+-                    owners.push(std::sync::Arc::new(MetalSurfacePollOwner::new(view)));
++                if !layer.is_null() {
++                    let excluded = if crate::layer::is_metal(layer) {
++                        descendant_view_layers(view)
++                    } else {
++                        Vec::new()
++                    };
++                    if crate::coreanimation::metal_subtree_has_surface_excluding(layer, &excluded) {
++                        owners.push(std::sync::Arc::new(MetalSurfacePollOwner::new(view)));
++                    }
+                 }
+                 let children = view_of(view).subviews;
+                 if let Some(children) =
+@@ -1043,6 +1083,11 @@ fn visit_metal_scene(
              }
          }
      }
@@ -5682,7 +7592,7 @@ index 221c3265..6a4e37fc 100644
      if !layer.is_null()
          && crate::layer::is_metal(layer)
          && let Some(frame) = unsafe { metal_contents_frame(view, layer) }
-@@ -1054,7 +1090,7 @@ fn visit_metal_scene(
+@@ -1054,7 +1099,7 @@ fn visit_metal_scene(
              frame,
              opacity: source_view_alpha * layer_opacity,
              opaque: crate::layer::opaque_of(layer),
@@ -5691,7 +7601,7 @@ index 221c3265..6a4e37fc 100644
              rounded: rounded.clone(),
              occluded: Vec::new(),
              native_pixels: None,
-@@ -1067,11 +1103,6 @@ fn visit_metal_scene(
+@@ -1067,11 +1112,6 @@ fn visit_metal_scene(
          });
          *seen_metal = true;
      }
@@ -5703,7 +7613,7 @@ index 221c3265..6a4e37fc 100644
      // The effective CA hierarchy, not the NSView child list alone, owns the
      // stacking order when ordinary layers interleave with backed views.
      let children = view_of(view).subviews;
-@@ -1322,6 +1353,25 @@ fn publish_metal_scene_at(sdl: sdl3::Window, now: f64, force: bool) {
+@@ -1322,6 +1362,25 @@ fn publish_metal_scene_at(sdl: sdl3::Window, now: f64, force: bool) {
      let differs = changed
          .as_ref()
          .is_none_or(|old| !same_metal_scene(old, &scene));
@@ -5729,7 +7639,7 @@ index 221c3265..6a4e37fc 100644
      if (differs || force)
          && let Some(hook) = METAL_SCENE_CHANGED.get()
      {
-@@ -1714,6 +1764,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
+@@ -1714,6 +1773,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
          crate::layer::set_delegate_of(layer, receiver);
      }
      crate::layer::set_contents_gravity_for_placement(layer, contents_placement(receiver));
@@ -5740,7 +7650,7 @@ index 221c3265..6a4e37fc 100644
      send_object(receiver, "setLayer:", layer);
      // `-setLayer:` may be overridden to refuse; the flag describes the layer
      // the view ended up with.
-@@ -1740,6 +1794,22 @@ fn contents_placement(view: Id) -> isize {
+@@ -1740,6 +1803,22 @@ fn contents_placement(view: Id) -> isize {
      }
  }
  
@@ -5763,7 +7673,7 @@ index 221c3265..6a4e37fc 100644
  /// `-makeBackingLayer`: a plain `CALayer`, autoreleased.
  unsafe extern "C" fn make_backing_layer(_receiver: Id, _sel: Sel) -> Id {
      let Some(class) = objc::class::lookup(c"CALayer") else {
-@@ -1759,20 +1829,40 @@ unsafe extern "C" fn wants_layer(receiver: Id, _sel: Sel) -> u8 {
+@@ -1759,20 +1838,40 @@ unsafe extern "C" fn wants_layer(receiver: Id, _sel: Sel) -> u8 {
  /// `-layerContentsPlacement`, whose default of zero is
  /// `NSViewLayerContentsPlacementScaleAxesIndependently`.
  unsafe extern "C" fn layer_contents_placement(receiver: Id, _sel: Sel) -> isize {
@@ -5807,7 +7717,20 @@ index 221c3265..6a4e37fc 100644
  /// `-[NSView setClipsToBounds:]`.
  ///
  /// Sets whether the view confines its drawing and that of its subviews to its
-@@ -2614,6 +2704,9 @@ pub unsafe fn superview_of(view: Id) -> Id {
+@@ -2489,6 +2588,12 @@ unsafe extern "C" fn hit_test_method(receiver: Id, _sel: Sel, point: NSPoint) ->
+     unsafe { hit_base(receiver, point, 0) }
+ }
+ 
++/// Base `NSView` hit-testing without redispatching `receiver`'s own `-hitTest:`.
++pub(crate) unsafe fn hit_test_base(receiver: Id, point: NSPoint) -> Id {
++    // SAFETY: same contract as `hit_test_method`.
++    unsafe { hit_base(receiver, point, 0) }
++}
++
+ /// Send `-updateTrackingAreas` down a view tree.
+ ///
+ /// AppKit sends it when a view is added to a window and whenever the geometry
+@@ -2614,6 +2719,9 @@ pub unsafe fn superview_of(view: Id) -> Id {
  /// not set that flag leaves the guest drawing a point-sized viewport into a
  /// pixel-sized surface.
  fn scale(receiver: Id) -> f64 {
@@ -5817,7 +7740,163 @@ index 221c3265..6a4e37fc 100644
      // SAFETY: a view of this crate's.
      let window = unsafe { window_of(receiver) };
      // SAFETY: null or a window this crate made.
-@@ -3573,6 +3666,19 @@ unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
+@@ -2650,8 +2758,46 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
+ 
+ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, frame: NSRect) {
+     let before = view_of(receiver).frame;
+-    view_of(receiver).frame = frame;
+-    note_geometry_change(receiver, before);
++    let cls = unsafe { objc::object::class_of(receiver) };
++    let origin_sel = objc::sel::get("setFrameOrigin:");
++    let size_sel = objc::sel::get("setFrameSize:");
++    let overrides_origin = cls.is_some_and(|c| {
++        c.method(origin_sel)
++            .is_some_and(|m| m.implementation() != set_frame_origin as objc::class::Imp)
++    });
++    let overrides_size = cls.is_some_and(|c| {
++        c.method(size_sel)
++            .is_some_and(|m| m.implementation() != set_frame_size as objc::class::Imp)
++    });
++    if !overrides_origin && !overrides_size {
++        view_of(receiver).frame = frame;
++        note_geometry_change(receiver, before);
++        return;
++    }
++    if frame.origin != before.origin {
++        if overrides_origin {
++            let f: unsafe extern "C" fn(Id, Sel, NSPoint) =
++                unsafe { std::mem::transmute(objc::msg::entry()) };
++            unsafe { f(receiver, origin_sel, frame.origin) };
++        } else {
++            let prev = view_of(receiver).frame;
++            view_of(receiver).frame.origin = frame.origin;
++            if frame.size == before.size {
++                note_geometry_change(receiver, prev);
++            }
++        }
++    }
++    if frame.size != before.size {
++        if overrides_size {
++            let f: unsafe extern "C" fn(Id, Sel, NSSize) =
++                unsafe { std::mem::transmute(objc::msg::entry()) };
++            unsafe { f(receiver, size_sel, frame.size) };
++        } else {
++            let prev = view_of(receiver).frame;
++            view_of(receiver).frame.size = frame.size;
++            note_geometry_change(receiver, prev);
++        }
++    }
+ }
+ 
+ unsafe extern "C" fn set_frame_size(receiver: Id, _sel: Sel, size: NSSize) {
+@@ -2805,6 +2951,96 @@ unsafe extern "C" fn convert_size_to_backing(receiver: Id, _sel: Sel, size: NSSi
+     }
+ }
+ 
++unsafe extern "C" fn convert_size_from_backing(receiver: Id, _sel: Sel, size: NSSize) -> NSSize {
++    let scale = scale(receiver);
++    NSSize {
++        width: size.width / scale,
++        height: size.height / scale,
++    }
++}
++
++unsafe extern "C" fn convert_point_to_backing(receiver: Id, _sel: Sel, point: NSPoint) -> NSPoint {
++    let scale = scale(receiver);
++    NSPoint {
++        x: point.x * scale,
++        y: point.y * scale,
++    }
++}
++
++unsafe extern "C" fn convert_point_from_backing(
++    receiver: Id,
++    _sel: Sel,
++    point: NSPoint,
++) -> NSPoint {
++    let scale = scale(receiver);
++    NSPoint {
++        x: point.x / scale,
++        y: point.y / scale,
++    }
++}
++
++unsafe extern "C" fn gesture_recognizers(receiver: Id, _sel: Sel) -> Id {
++    let list = crate::props::object(receiver, "_rosemaryGestureRecognizers");
++    if !list.is_null() {
++        return list;
++    }
++    objc::arc::autorelease(corefoundation::collections::new_array(
++        &[],
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    ) as Id)
++}
++
++unsafe extern "C" fn add_gesture_recognizer(receiver: Id, _sel: Sel, recognizer: Id) {
++    if recognizer.is_null() {
++        return;
++    }
++    let mut list = crate::props::object(receiver, "_rosemaryGestureRecognizers");
++    if list.is_null() {
++        list = corefoundation::collections::new_array(
++            &[],
++            corefoundation::callbacks::Policy::from_type_callbacks(),
++            true,
++        ) as Id;
++        unsafe {
++            crate::props::set_retained(
++                receiver,
++                objc::sel::get("set_rosemaryGestureRecognizers:"),
++                list,
++            )
++        };
++        objc::arc::release(list);
++    }
++    // SAFETY: `NSMutableArray -addObject:` and weak view association on recognizer.
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
++        f(list, objc::sel::get("addObject:"), recognizer);
++    }
++    objc::arc::set_associated(
++        recognizer,
++        objc::sel::get("_rosemaryGestureView") as *const c_void,
++        receiver,
++    );
++}
++
++unsafe extern "C" fn remove_gesture_recognizer(receiver: Id, _sel: Sel, recognizer: Id) {
++    if recognizer.is_null() {
++        return;
++    }
++    let list = crate::props::object(receiver, "_rosemaryGestureRecognizers");
++    if !list.is_null() {
++        unsafe {
++            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
++            f(list, objc::sel::get("removeObject:"), recognizer);
++        }
++    }
++    objc::arc::set_associated(
++        recognizer,
++        objc::sel::get("_rosemaryGestureView") as *const c_void,
++        std::ptr::null_mut(),
++    );
++}
++
+ /// `-mouse:inRect:`, which is `NSMouseInRect` with the view's own flippedness:
+ /// the edge a point on it counts as inside is the top one either way up.
+ unsafe extern "C" fn mouse_in_rect(receiver: Id, _sel: Sel, point: NSPoint, rect: NSRect) -> u8 {
+@@ -3124,6 +3360,9 @@ pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
+     if old != new {
+         crate::layout::note_tree_changed();
+         tell_tree_bare(view, "viewDidMoveToWindow");
++        if !new.is_null() {
++            tell_tree_bare(view, "viewDidChangeBackingProperties");
++        }
+     }
+     // Reparenting also changes the presentation frame when the window is unchanged.
+     // Retire Metal views from the old SDL window after the hierarchy is updated.
+@@ -3573,6 +3812,19 @@ unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
  
  unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
  
@@ -5837,7 +7916,31 @@ index 221c3265..6a4e37fc 100644
  unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
  
  unsafe extern "C" fn ignored_integer(_receiver: Id, _sel: Sel, _value: isize) {}
-@@ -3714,6 +3820,8 @@ pub(crate) fn install() {
+@@ -3642,6 +3894,15 @@ pub(crate) fn install() {
+         "convertRectFromBacking:" => convert_rect_from_backing,
+             c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+         "convertSizeToBacking:" => convert_size_to_backing, c"{CGSize=dd}32@0:8{CGSize=dd}16";
++        "convertSizeFromBacking:" => convert_size_from_backing, c"{CGSize=dd}32@0:8{CGSize=dd}16";
++        "convertPointToBacking:" => convert_point_to_backing, c"{CGPoint=dd}32@0:8{CGPoint=dd}16";
++        "convertPointFromBacking:" => convert_point_from_backing,
++            c"{CGPoint=dd}32@0:8{CGPoint=dd}16";
++        "wantsRestingTouches" => crate::props::get_bool, c"c16@0:8";
++        "setWantsRestingTouches:" => crate::props::set_bool, c"v20@0:8c16";
++        "gestureRecognizers" => gesture_recognizers, c"@16@0:8";
++        "addGestureRecognizer:" => add_gesture_recognizer, c"v24@0:8@16";
++        "removeGestureRecognizer:" => remove_gesture_recognizer, c"v24@0:8@16";
+         "convertPoint:fromView:" => convert_point_from_view, c"{CGPoint=dd}40@0:8{CGPoint=dd}16@32";
+         "convertPoint:toView:" => convert_point_to_view, c"{CGPoint=dd}40@0:8{CGPoint=dd}16@32";
+         "mouse:inRect:" => mouse_in_rect,
+@@ -3676,6 +3937,7 @@ pub(crate) fn install() {
+         "isDescendantOf:" => is_descendant_of, c"c24@0:8@16";
+         "viewWillMoveToWindow:" => hook_with_object, c"v24@0:8@16";
+         "viewDidMoveToWindow" => hook, c"v16@0:8";
++        "viewDidChangeBackingProperties" => hook, c"v16@0:8";
+         "viewWillMoveToSuperview:" => hook_with_object, c"v24@0:8@16";
+         "viewDidMoveToSuperview" => hook, c"v16@0:8";
+         "didAddSubview:" => hook_with_object, c"v24@0:8@16";
+@@ -3714,6 +3976,8 @@ pub(crate) fn install() {
          // no observable result other than which future drag messages arrive.
          "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
          "unregisterDraggedTypes" => ignored, c"v16@0:8";
@@ -5846,7 +7949,7 @@ index 221c3265..6a4e37fc 100644
          "setAutoresizingMask:" => set_autoresizing_mask, c"v24@0:8Q16";
          "autoresizingMask" => autoresizing_mask, c"Q16@0:8";
          "setAutoresizesSubviews:" => set_autoresizes_subviews, c"v20@0:8c16";
-@@ -3744,9 +3852,8 @@ pub(crate) fn install() {
+@@ -3744,9 +4008,8 @@ pub(crate) fn install() {
          "setLayer:" => set_layer, c"v24@0:8@16";
          "layer" => layer, c"@16@0:8";
          "setWantsLayer:" => set_wants_layer, c"v20@0:8c16";
@@ -5858,7 +7961,7 @@ index 221c3265..6a4e37fc 100644
          "setLayerContentsPlacement:" => set_layer_contents_placement, c"v24@0:8q16";
          "layerContentsPlacement" => layer_contents_placement, c"q16@0:8";
          "makeBackingLayer" => make_backing_layer, c"@16@0:8";
-@@ -6246,6 +6353,43 @@ mod tests {
+@@ -6246,6 +6509,43 @@ mod tests {
          objc::arc::release(view);
      }
  
@@ -5902,8 +8005,287 @@ index 221c3265..6a4e37fc 100644
      #[test]
      fn animated_ca_ancestor_position_and_bounds_republish_static_metal_clipping() {
          if !sdl3::isolated::run_here() {
+@@ -7781,4 +8081,102 @@ mod native_partial_draw_regression {
+         crate::backing::forget(child);
+         objc::arc::release(window);
+     }
++
++    #[test]
++    fn view_backing_point_conversion_and_gesture_recognizers_round_trip() {
++        crate::bootstrap();
++        let v = view(rect(0.0, 0.0, 100.0, 80.0));
++        let pt_fn: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let sz_fn: unsafe extern "C" fn(Id, Sel, NSSize) -> NSSize =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let p = NSPoint { x: 10.0, y: 20.0 };
++        let bp = unsafe { pt_fn(v, objc::sel::get("convertPointToBacking:"), p) };
++        let back = unsafe { pt_fn(v, objc::sel::get("convertPointFromBacking:"), bp) };
++        assert!((back.x - p.x).abs() < 1e-6 && (back.y - p.y).abs() < 1e-6);
++        let s = NSSize {
++            width: 30.0,
++            height: 40.0,
++        };
++        let bs = unsafe { sz_fn(v, objc::sel::get("convertSizeToBacking:"), s) };
++        let sback = unsafe { sz_fn(v, objc::sel::get("convertSizeFromBacking:"), bs) };
++        assert!((sback.width - s.width).abs() < 1e-6 && (sback.height - s.height).abs() < 1e-6);
++
++        let rec_cls = objc::class::ptr(
++            objc::class::lookup(c"NSClickGestureRecognizer").expect("NSClickGestureRecognizer"),
++        ) as Id;
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_void1: unsafe extern "C" fn(Id, Sel, Id) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let count_fn: unsafe extern "C" fn(Id, Sel) -> usize =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let rec = unsafe {
++            let a = send0(rec_cls, objc::sel::get("alloc"));
++            send0(a, objc::sel::get("init"))
++        };
++        unsafe {
++            send_void1(v, objc::sel::get("addGestureRecognizer:"), rec);
++            let list = send0(v, objc::sel::get("gestureRecognizers"));
++            assert_eq!(count_fn(list, objc::sel::get("count")), 1);
++            send_void1(v, objc::sel::get("removeGestureRecognizer:"), rec);
++            let list2 = send0(v, objc::sel::get("gestureRecognizers"));
++            assert_eq!(count_fn(list2, objc::sel::get("count")), 0);
++        }
++        objc::arc::release(rec);
++        objc::arc::release(v);
++    }
++
++    #[test]
++    fn set_frame_and_window_attachment_invoke_subclass_set_frame_size_and_backing_properties() {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        static RESHAPES: AtomicUsize = AtomicUsize::new(0);
++        static BACKING: AtomicUsize = AtomicUsize::new(0);
++
++        unsafe extern "C" fn custom_set_frame_size(receiver: Id, sel: Sel, size: NSSize) {
++            unsafe { set_frame_size(receiver, sel, size) };
++            RESHAPES.fetch_add(1, Ordering::Relaxed);
++        }
++        unsafe extern "C" fn custom_backing(_receiver: Id, _sel: Sel) {
++            BACKING.fetch_add(1, Ordering::Relaxed);
++        }
++
++        crate::bootstrap();
++        let sup = objc::class::lookup(c"NSView").unwrap();
++        let name = c"RosemaryReshapeSubclassView";
++        let cls = objc::class::lookup(name).unwrap_or_else(|| {
++            let pair = objc::class::allocate_pair(Some(sup), name, 0).unwrap();
++            pair.add_method(
++                objc::sel::get("setFrameSize:"),
++                custom_set_frame_size as objc::class::Imp,
++                c"v32@0:8{CGSize=dd}16",
++            );
++            pair.add_method(
++                objc::sel::get("viewDidChangeBackingProperties"),
++                custom_backing as objc::class::Imp,
++                c"v16@0:8",
++            );
++            objc::class::register_pair(pair);
++            pair
++        });
++
++        RESHAPES.store(0, Ordering::Relaxed);
++        BACKING.store(0, Ordering::Relaxed);
++        let child = objc::object::create_instance(cls, 0);
++        let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let set_frame_fn: unsafe extern "C" fn(Id, Sel, NSRect) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let child = unsafe { init(child, objc::sel::get("initWithFrame:"), NSRect::default()) };
++        unsafe {
++            set_frame_fn(child, objc::sel::get("setFrame:"), rect(0.0, 0.0, 480.0, 600.0));
++        }
++        assert_eq!(RESHAPES.load(Ordering::Relaxed), 1);
++        assert_eq!(frame_of(child).size.width, 480.0);
++        assert_eq!(frame_of(child).size.height, 600.0);
++
++        did_move_to_window(child, std::ptr::null_mut(), 0x1 as Id);
++        assert_eq!(BACKING.load(Ordering::Relaxed), 1);
++        objc::arc::release(child);
++    }
+ }
+diff --git a/crates/appkit/src/view_controller.rs b/crates/appkit/src/view_controller.rs
+index 7ffb2889..0ea34df8 100644
+--- a/crates/appkit/src/view_controller.rs
++++ b/crates/appkit/src/view_controller.rs
+@@ -153,6 +153,128 @@ pub(crate) fn set_accessory_window(accessory: Id, window: Id) {
+     );
+ }
+ 
++unsafe extern "C" fn parent_view_controller(receiver: Id, _sel: Sel) -> Id {
++    props::object(receiver, "_rosemaryParentViewController")
++}
++
++unsafe extern "C" fn child_view_controllers(receiver: Id, _sel: Sel) -> Id {
++    let list = props::object(receiver, "_rosemaryChildViewControllers");
++    if !list.is_null() {
++        return list;
++    }
++    objc::arc::autorelease(corefoundation::collections::new_array(
++        &[],
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    ) as Id)
++}
++
++unsafe extern "C" fn add_child_view_controller(receiver: Id, _sel: Sel, child: Id) {
++    if child.is_null() {
++        return;
++    }
++    let mut list = props::object(receiver, "_rosemaryChildViewControllers");
++    if list.is_null() {
++        list = corefoundation::collections::new_array(
++            &[],
++            corefoundation::callbacks::Policy::from_type_callbacks(),
++            true,
++        ) as Id;
++        unsafe {
++            props::set_retained(
++                receiver,
++                objc::sel::get("set_rosemaryChildViewControllers:"),
++                list,
++            )
++        };
++        objc::arc::release(list);
++    }
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
++        f(list, objc::sel::get("addObject:"), child);
++    }
++    objc::arc::set_associated(
++        child,
++        objc::sel::get("_rosemaryParentViewController") as *const std::ffi::c_void,
++        receiver,
++    );
++}
++
++unsafe extern "C" fn remove_from_parent_view_controller(receiver: Id, _sel: Sel) {
++    let parent = props::object(receiver, "_rosemaryParentViewController");
++    if !parent.is_null() {
++        let list = props::object(parent, "_rosemaryChildViewControllers");
++        if !list.is_null() {
++            unsafe {
++                let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
++                f(list, objc::sel::get("removeObject:"), receiver);
++            }
++        }
++        objc::arc::set_associated(
++            receiver,
++            objc::sel::get("_rosemaryParentViewController") as *const std::ffi::c_void,
++            std::ptr::null_mut(),
++        );
++    }
++}
++
++unsafe extern "C" fn gesture_init_with_target_action(
++    receiver: Id,
++    _sel: Sel,
++    target: Id,
++    action: Sel,
++) -> Id {
++    if receiver.is_null() {
++        return receiver;
++    }
++    objc::arc::set_associated_with_policy(
++        receiver,
++        objc::sel::get("_rosemaryGestureTarget") as *const std::ffi::c_void,
++        target,
++        0,
++    );
++    props::set_integer_of(receiver, "action", action as usize);
++    props::set_integer_of(receiver, "enabled", 1);
++    receiver
++}
++
++unsafe extern "C" fn gesture_target(receiver: Id, _sel: Sel) -> Id {
++    props::object(receiver, "_rosemaryGestureTarget")
++}
++
++unsafe extern "C" fn gesture_set_target(receiver: Id, _sel: Sel, target: Id) {
++    objc::arc::set_associated_with_policy(
++        receiver,
++        objc::sel::get("_rosemaryGestureTarget") as *const std::ffi::c_void,
++        target,
++        0,
++    );
++}
++
++unsafe extern "C" fn gesture_action(receiver: Id, _sel: Sel) -> Sel {
++    props::integer(receiver, "action") as Sel
++}
++
++unsafe extern "C" fn gesture_set_action(receiver: Id, _sel: Sel, action: Sel) {
++    props::set_integer_of(receiver, "action", action as usize);
++}
++
++unsafe extern "C" fn gesture_view(receiver: Id, _sel: Sel) -> Id {
++    props::object(receiver, "_rosemaryGestureView")
++}
++
++unsafe extern "C" fn gesture_location_in_view(
++    _receiver: Id,
++    _sel: Sel,
++    _view: Id,
++) -> foundation::geometry::NSPoint {
++    foundation::geometry::NSPoint { x: 0.0, y: 0.0 }
++}
++
++unsafe extern "C" fn gesture_state(_receiver: Id, _sel: Sel) -> isize {
++    0
++}
++
+ pub(crate) fn install() {
+     let class = objc::class::lookup(c"NSViewController").expect("declared before its methods");
+     methods!(class, {
+@@ -171,7 +293,42 @@ pub(crate) fn install() {
+         "viewWillLayout" => nothing, c"v16@0:8";
+         "viewDidLayout" => nothing, c"v16@0:8";
+         "updateViewConstraints" => nothing, c"v16@0:8";
++        "parentViewController" => parent_view_controller, c"@16@0:8";
++        "childViewControllers" => child_view_controllers, c"@16@0:8";
++        "addChildViewController:" => add_child_view_controller, c"v24@0:8@16";
++        "removeFromParentViewController" => remove_from_parent_view_controller, c"v16@0:8";
+     });
++    if let Some(gr) = objc::class::lookup(c"NSGestureRecognizer") {
++        methods!(gr, {
++            "initWithTarget:action:" => gesture_init_with_target_action, c"@32@0:8@16:24";
++            "target" => gesture_target, c"@16@0:8";
++            "setTarget:" => gesture_set_target, c"v24@0:8@16";
++            "action" => gesture_action, c":16@0:8";
++            "setAction:" => gesture_set_action, c"v24@0:8:16";
++            "view" => gesture_view, c"@16@0:8";
++            "state" => gesture_state, c"q16@0:8";
++            "locationInView:" => gesture_location_in_view, c"{CGPoint=dd}24@0:8@16";
++            "isEnabled" => props::get_bool, c"c16@0:8";
++            "enabled" => props::get_bool, c"c16@0:8";
++            "setEnabled:" => props::set_bool, c"v20@0:8c16";
++            "delaysPrimaryMouseButtonEvents" => props::get_bool, c"c16@0:8";
++            "setDelaysPrimaryMouseButtonEvents:" => props::set_bool, c"v20@0:8c16";
++            "delaysSecondaryMouseButtonEvents" => props::get_bool, c"c16@0:8";
++            "setDelaysSecondaryMouseButtonEvents:" => props::set_bool, c"v20@0:8c16";
++            "delaysOtherMouseButtonEvents" => props::get_bool, c"c16@0:8";
++            "setDelaysOtherMouseButtonEvents:" => props::set_bool, c"v20@0:8c16";
++        });
++    }
++    if let Some(click) = objc::class::lookup(c"NSClickGestureRecognizer") {
++        methods!(click, {
++            "numberOfClicksRequired" => props::get_integer, c"q16@0:8";
++            "setNumberOfClicksRequired:" => props::set_integer, c"v24@0:8q16";
++            "buttonMask" => props::get_integer, c"Q16@0:8";
++            "setButtonMask:" => props::set_integer, c"v24@0:8Q16";
++            "numberOfTouchesRequired" => props::get_integer, c"q16@0:8";
++            "setNumberOfTouchesRequired:" => props::set_integer, c"v24@0:8q16";
++        });
++    }
+     properties!(class, {
+         copied "nibName", "setNibName:";
+         retained "nibBundle", "setNibBundle:";
 diff --git a/crates/appkit/src/window.rs b/crates/appkit/src/window.rs
-index 484056dd..db80e0d0 100644
+index 484056dd..6124091d 100644
 --- a/crates/appkit/src/window.rs
 +++ b/crates/appkit/src/window.rs
 @@ -89,6 +89,9 @@ pub struct Window {
@@ -5916,7 +8298,16 @@ index 484056dd..db80e0d0 100644
      /// `-setTitleVisibility:`, `NSWindowTitleHidden` being 1.
      title_visibility: isize,
      /// `-windowController`, not retained: the controller owns the window.
-@@ -150,6 +153,9 @@ mod style {
+@@ -106,6 +109,8 @@ pub struct Window {
+     frame_view: Id,
+     /// `-titlebarAccessoryViewControllers`, an owned mutable array or null.
+     accessories: Id,
++    /// `-setIgnoresMouseEvents:`: click-through overlay/tooltip state.
++    ignores_mouse_events: usize,
+ }
+ 
+ pub const INSTANCE_SIZE: usize = size_of::<Window>();
+@@ -150,6 +155,9 @@ mod style {
      /// `NSWindowStyleMaskFullScreen`, which AppKit sets and clears itself;
      /// see `style_mask`.
      pub const FULL_SCREEN: usize = 1 << 14;
@@ -5926,7 +8317,7 @@ index 484056dd..db80e0d0 100644
  }
  
  /// The `NSWindowLevel`s that say what a window is *for*.
-@@ -505,7 +511,10 @@ pub(crate) fn trace(args: std::fmt::Arguments) {
+@@ -505,7 +513,10 @@ pub(crate) fn trace(args: std::fmt::Arguments) {
      if !tracing() {
          return;
      }
@@ -5938,7 +8329,55 @@ index 484056dd..db80e0d0 100644
      eprintln!("{line}");
      crate::event::debug_log(&line);
  }
-@@ -571,6 +580,7 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
+@@ -540,6 +551,47 @@ pub fn add_destroy_hook(hook: fn(sdl3::Window)) {
+     }
+ }
+ 
++/// What to run after a previously hidden SDL window is shown again.
++///
++/// On Wayland, hiding a window unmaps its `wl_surface` and destroys its
++/// `xdg_toplevel`/`xdg_popup`; re-showing it requires a fresh buffer commit
++/// (and retired Vulkan swapchain rebuild) before the compositor maps it again.
++static SHOW_HOOKS: std::sync::Mutex<Vec<fn(sdl3::Window)>> = std::sync::Mutex::new(Vec::new());
++
++/// Run `hook` when a previously hidden SDL window is ordered front again.
++pub fn add_show_hook(hook: fn(sdl3::Window)) {
++    let mut hooks = SHOW_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
++    if !hooks
++        .iter()
++        .any(|existing| std::ptr::fn_addr_eq(*existing, hook))
++    {
++        hooks.push(hook);
++    }
++}
++
++fn run_show_hooks(sdl: sdl3::Window) {
++    let hooks = SHOW_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    for hook in hooks {
++        hook(sdl);
++    }
++}
++
++/// Hide transient tooltip/drag-preview windows when the application loses host
++/// focus so high-level overlays never remain stuck across other desktop apps.
++pub(crate) fn hide_transient_on_deactivate() {
++    let order_out_sel = objc::sel::get("orderOut:");
++    for object in all() {
++        let window = window_of(object);
++        if window.shown == 0 || window.sdl.is_null() {
++            continue;
++        }
++        if presentation(window) == Presentation::Tooltip {
++            // SAFETY: `-orderOut:` is `void (id, SEL, id)` on this crate's window.
++            unsafe { order_out(object, order_out_sel, std::ptr::null_mut()) };
++        }
++    }
++}
++
+ /// Preserve guest NSWindow popup objects when their SDL parent is remade.
+ /// SDL attaches native popups to a particular parent allocation, so they
+ /// cannot outlive that parent without being recreated themselves.
+@@ -571,6 +623,7 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
          };
          let flags = (creation_flags(window_of(object).style_mask, api)
              & !sdl3::video::flags::BORDERLESS)
@@ -5946,7 +8385,7 @@ index 484056dd..db80e0d0 100644
              | popup;
          let Some(new) =
              sdl3::video::create_popup_window(new_parent, x, y, width.max(1), height.max(1), flags)
-@@ -793,7 +803,8 @@ fn accessory_view(controller: Id) -> Id {
+@@ -793,7 +846,8 @@ fn accessory_view(controller: Id) -> Id {
  }
  
  /// Place the accessories along the top of the frame view, each its own
@@ -5956,7 +8395,7 @@ index 484056dd..db80e0d0 100644
  ///
  /// FIXME (ACCURACY): an accessory placed at the titlebar's leading or
  /// trailing edge goes under it with the rest, since the titlebar here is not
-@@ -811,6 +822,7 @@ fn layout_titlebar(object: Id, size: NSSize) {
+@@ -811,6 +865,7 @@ fn layout_titlebar(object: Id, size: NSSize) {
          },
      );
      let mut top = size.height;
@@ -5964,7 +8403,7 @@ index 484056dd..db80e0d0 100644
      for controller in accessories_of(object) {
          let view = accessory_view(controller);
          if view.is_null() || crate::props::integer(controller, "hidden") != 0 {
-@@ -821,6 +833,9 @@ fn layout_titlebar(object: Id, size: NSSize) {
+@@ -821,6 +876,9 @@ fn layout_titlebar(object: Id, size: NSSize) {
              (None, Some(least)) => least.max(crate::view::frame_of(view).size.height),
              (None, None) => crate::view::frame_of(view).size.height,
          };
@@ -5974,7 +8413,7 @@ index 484056dd..db80e0d0 100644
          top -= height;
          send_frame(
              view,
-@@ -833,6 +848,16 @@ fn layout_titlebar(object: Id, size: NSSize) {
+@@ -833,6 +891,16 @@ fn layout_titlebar(object: Id, size: NSSize) {
              },
          );
      }
@@ -5991,7 +8430,7 @@ index 484056dd..db80e0d0 100644
      if !window.content_view.is_null() {
          send_frame(
              window.content_view,
-@@ -840,7 +865,7 @@ fn layout_titlebar(object: Id, size: NSSize) {
+@@ -840,7 +908,7 @@ fn layout_titlebar(object: Id, size: NSSize) {
                  origin: NSPoint::default(),
                  size: NSSize {
                      width: size.width,
@@ -6000,7 +8439,104 @@ index 484056dd..db80e0d0 100644
                  },
              },
          );
-@@ -983,8 +1008,14 @@ pub(crate) fn content_inset(object: Id) -> CGFloat {
+@@ -853,6 +921,87 @@ unsafe extern "C" fn add_titlebar_accessory(receiver: Id, sel: Sel, controller:
+     unsafe { insert_titlebar_accessory(receiver, sel, controller, count) };
+ }
+ 
++/// `-hitTest:` on a window's internal frame view (`NSThemeFrame` equivalent).
++///
++/// Under `NSWindowStyleMaskFullSizeContentView`, titlebar accessory views
++/// overlap the top of `contentView`. Real AppKit lets clicks on an empty
++/// spacer `NSView` inside a titlebar accessory (the standard macOS pattern for
++/// customizing titlebar height, used by Qt/Electron/CapCut) fall through to
++/// `contentView`, while interactive controls or custom views in an accessory
++/// still intercept hits normally.
++unsafe extern "C" fn frame_view_hit_test(receiver: Id, _sel: Sel, point: NSPoint) -> Id {
++    // SAFETY: `receiver` is a live view of this crate's.
++    let window = unsafe { crate::view::window_of(receiver) };
++    if window.is_null() {
++        return unsafe { crate::view::hit_test_base(receiver, point) };
++    }
++    let w = window_of(window);
++    if w.style_mask & style::FULL_SIZE_CONTENT_VIEW == 0 || w.content_view.is_null() {
++        return unsafe { crate::view::hit_test_base(receiver, point) };
++    }
++    let frame = crate::view::frame_of(receiver);
++    if !crate::geometry::mouse_in_rect(point, frame, false) {
++        return std::ptr::null_mut();
++    }
++    let local = NSPoint {
++        x: point.x - frame.origin.x,
++        y: point.y - frame.origin.y,
++    };
++    let plain_nsview = objc::class::lookup(c"NSView");
++    let mut fallback: Id = std::ptr::null_mut();
++    for controller in accessories_of(window).into_iter().rev() {
++        if crate::props::integer(controller, "hidden") != 0 {
++            continue;
++        }
++        let view = accessory_view(controller);
++        if view.is_null() {
++            continue;
++        }
++        // SAFETY: `view` is a live subview in `receiver`'s coordinate space.
++        let hit = unsafe { crate::view::hit_test(view, local) };
++        if hit.is_null() {
++            continue;
++        }
++        let is_bare_spacer = hit == view
++            && plain_nsview.is_some_and(|base| {
++                // SAFETY: `view` is a live ObjC object.
++                unsafe { objc::object::class_of(view) }.is_some_and(|cls| std::ptr::eq(cls, base))
++            });
++        if !is_bare_spacer {
++            return hit;
++        }
++        if fallback.is_null() {
++            fallback = hit;
++        }
++    }
++    // SAFETY: `content_view` is a live subview in `receiver`'s coordinate space.
++    let content_hit = unsafe { crate::view::hit_test(w.content_view, local) };
++    if !content_hit.is_null() {
++        return content_hit;
++    }
++    if !fallback.is_null() {
++        return fallback;
++    }
++    receiver
++}
++
++fn frame_view_class() -> &'static objc::class::Class {
++    if let Some(existing) = objc::class::lookup(c"RosemaryWindowFrameView") {
++        return existing;
++    }
++    let base = objc::class::lookup(c"NSView").expect("NSView");
++    if let Some(subclass) = objc::class::allocate_pair(Some(base), c"RosemaryWindowFrameView", 0) {
++        subclass.add_method(
++            objc::sel::get("hitTest:"),
++            frame_view_hit_test as objc::class::Imp,
++            c"@32@0:8{CGPoint=dd}16",
++        );
++        objc::class::register_pair(subclass);
++        return objc::class::lookup(c"RosemaryWindowFrameView").expect("just registered");
++    }
++    objc::class::lookup(c"RosemaryWindowFrameView").unwrap_or(base)
++}
++
+ /// `-insertTitlebarAccessoryViewController:atIndex:`.
+ unsafe extern "C" fn insert_titlebar_accessory(
+     receiver: Id,
+@@ -872,7 +1021,7 @@ unsafe extern "C" fn insert_titlebar_accessory(
+         ) as Id;
+     }
+     if window.frame_view.is_null() {
+-        let class = objc::class::lookup(c"NSView").expect("NSView");
++        let class = frame_view_class();
+         let frame_view = objc::object::create_instance(class, 0);
+         // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
+         let frame_view = unsafe {
+@@ -983,8 +1132,14 @@ pub(crate) fn content_inset(object: Id) -> CGFloat {
  }
  
  fn inset_of(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
@@ -6016,7 +8552,7 @@ index 484056dd..db80e0d0 100644
          style_mask & style::TITLED != 0,
          is_panel(object),
          fullscreen,
-@@ -1629,7 +1660,10 @@ pub unsafe fn init_with_content_rect_for_tests(window: Id, rect: NSRect) -> bool
+@@ -1629,7 +1784,10 @@ pub unsafe fn init_with_content_rect_for_tests(window: Id, rect: NSRect) -> bool
  /// outright - so a guest which asks for an `NSOpenGLContext` has its window
  /// rebuilt as an OpenGL one; see [`rebuild_for_opengl`].
  fn creation_flags(style_mask: usize, api: Api) -> u64 {
@@ -6028,7 +8564,7 @@ index 484056dd..db80e0d0 100644
      if matches!(api, Api::OpenGl) {
          flags |= sdl3::video::flags::OPENGL;
      }
-@@ -1742,7 +1776,7 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
+@@ -1742,7 +1900,7 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
      let shown = window.shown != 0;
      let (x, y, _, _) = crate::geometry::rect_to_sdl(window.requested);
  
@@ -6037,7 +8573,23 @@ index 484056dd..db80e0d0 100644
      let new = match want.popup_flags() {
          Some(popup) => {
              let parent = popup_parent(receiver);
-@@ -2461,13 +2495,19 @@ fn order_front(receiver: Id, make_key: bool) {
+@@ -1810,6 +1968,7 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
+         }
+     }
+     apply_mouse_confinement(receiver);
++    apply_ignores_mouse_events(receiver);
+     true
+ }
+ 
+@@ -2452,6 +2611,7 @@ fn order_front(receiver: Id, make_key: bool) {
+     if window.sdl.is_null() {
+         return;
+     }
++    let was_shown = window.shown != 0;
+     let want = presentation(window);
+     trace!(
+         "{receiver:p} ordered front as {want:?}: style {:#x} level {}",
+@@ -2461,15 +2621,23 @@ fn order_front(receiver: Id, make_key: bool) {
      // window its style mask and its level after making it, and reuses one
      // window as a dialog, then as a tooltip. A popup's parent has to be on the
      // screen, so a popup with nothing to hang off stays a toplevel.
@@ -6048,6 +8600,8 @@ index 484056dd..db80e0d0 100644
 -            true => Api::OpenGl,
 -            false => Api::Undecided,
 -        };
+-        remake(receiver, api, want);
+-    }
 +    let api = match draws_with_opengl(window.sdl) {
 +        true => Api::OpenGl,
 +        false => Api::Undecided,
@@ -6060,11 +8614,28 @@ index 484056dd..db80e0d0 100644
 +    let transparent = sdl3::video::flags::TRANSPARENT;
 +    let wants_alpha = (creation_flags(window.style_mask, api) | alpha_flag(receiver)) & transparent;
 +    let alpha_changed = wants_alpha != sdl3::video::window_flags(window.sdl) & transparent;
-+    if kind_changed || alpha_changed {
-         remake(receiver, api, want);
-     }
++    let remade = if kind_changed || alpha_changed {
++        remake(receiver, api, want)
++    } else {
++        false
++    };
      let window = window_of(receiver);
-@@ -2904,6 +2944,9 @@ unsafe extern "C" fn user_space_scale_factor(receiver: Id, sel: Sel) -> f64 {
+     let sdl = window.sdl;
+     apply_style(receiver);
+@@ -2499,6 +2667,12 @@ fn order_front(receiver: Id, make_key: bool) {
+     }
+     window_of(receiver).shown = 1;
+     window_of(receiver).ordered = ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++    apply_ignores_mouse_events(receiver);
++    if !was_shown && !remade {
++        crate::backing::window_background_changed(receiver);
++        crate::view::invalidate_metal_scene_for_window(sdl);
++        run_show_hooks(sdl);
++    }
+     trace!(
+         "{receiver:p} shown at sdl {:?} size {:?}",
+         sdl3::video::window_position(sdl),
+@@ -2904,6 +3078,9 @@ unsafe extern "C" fn user_space_scale_factor(receiver: Id, sel: Sel) -> f64 {
  }
  
  unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
@@ -6074,7 +8645,77 @@ index 484056dd..db80e0d0 100644
      let sdl = window_of(receiver).sdl;
      match sdl.is_null() {
          true => 1.0,
-@@ -3035,8 +3078,12 @@ unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
+@@ -2935,6 +3112,46 @@ unsafe extern "C" fn convert_rect_from_backing(receiver: Id, sel: Sel, rect: NSR
+     scale_rect(rect, 1.0 / unsafe { backing_scale_factor(receiver, sel) })
+ }
+ 
++unsafe extern "C" fn convert_point_to_backing(
++    receiver: Id,
++    sel: Sel,
++    point: NSPoint,
++) -> NSPoint {
++    let s = unsafe { backing_scale_factor(receiver, sel) };
++    NSPoint {
++        x: point.x * s,
++        y: point.y * s,
++    }
++}
++
++unsafe extern "C" fn convert_point_from_backing(
++    receiver: Id,
++    sel: Sel,
++    point: NSPoint,
++) -> NSPoint {
++    let s = unsafe { backing_scale_factor(receiver, sel) };
++    NSPoint {
++        x: point.x / s,
++        y: point.y / s,
++    }
++}
++
++unsafe extern "C" fn convert_size_to_backing(receiver: Id, sel: Sel, size: NSSize) -> NSSize {
++    let s = unsafe { backing_scale_factor(receiver, sel) };
++    NSSize {
++        width: size.width * s,
++        height: size.height * s,
++    }
++}
++
++unsafe extern "C" fn convert_size_from_backing(receiver: Id, sel: Sel, size: NSSize) -> NSSize {
++    let s = unsafe { backing_scale_factor(receiver, sel) };
++    NSSize {
++        width: size.width / s,
++        height: size.height / s,
++    }
++}
++
+ /// `-animator`: the window itself, as a view's is, so what a program animates
+ /// is set at once, which is where the animation would have ended.
+ unsafe extern "C" fn animator(receiver: Id, _sel: Sel) -> Id {
+@@ -2950,12 +3167,20 @@ unsafe extern "C" fn set_background_color(receiver: Id, _sel: Sel, color: Id) {
+ 
+ /// The window's `backgroundColor` as straight RGBA: `windowBackgroundColor`
+ /// in the current appearance when the program never set one.
++///
++/// The window is asked via `-backgroundColor`, not read off the ivar directly:
++/// Qt's `QNSWindow` overrides `-backgroundColor` to return `[NSColor clearColor]`
++/// for translucent windows without ever calling `-setBackgroundColor:`.
+ fn background_rgba(window: Id) -> (f64, f64, f64, f64) {
+-    let color = window_of(window).background;
++    // SAFETY: `-backgroundColor` is `NSColor * (id, SEL)` on every window.
++    let color = unsafe {
++        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
++        f(window, objc::sel::get("backgroundColor"))
++    };
+     match color.is_null() {
+         true => crate::color::named_components(WINDOW_BACKGROUND)
+             .expect("windowBackgroundColor is a named colour"),
+-        // SAFETY: an object the window retained.
++        // SAFETY: an `NSColor` returned by `-backgroundColor`.
+         false => unsafe { crate::color::components(color) },
+     }
+ }
+@@ -3035,8 +3260,12 @@ unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
      if window.style_mask != mask {
          trace!("{receiver:p} style {:#x} -> {mask:#x}", window.style_mask);
      }
@@ -6087,7 +8728,7 @@ index 484056dd..db80e0d0 100644
  }
  
  /// The content size the guest last asked this window for, in the units
-@@ -3756,8 +3803,74 @@ unsafe extern "C" fn parent_window(receiver: Id, _sel: Sel) -> Id {
+@@ -3756,8 +3985,92 @@ unsafe extern "C" fn parent_window(receiver: Id, _sel: Sel) -> Id {
  
  unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
  
@@ -6133,6 +8774,24 @@ index 484056dd..db80e0d0 100644
 +    window_of(receiver).non_opaque = usize::from(flag == 0);
 +}
 +
++fn apply_ignores_mouse_events(receiver: Id) {
++    let window = window_of(receiver);
++    if window.sdl.is_null() {
++        return;
++    }
++    let ignores = window.ignores_mouse_events != 0 || presentation(window) == Presentation::Tooltip;
++    sdl3::video::set_window_ignores_mouse(window.sdl, ignores);
++}
++
++unsafe extern "C" fn ignores_mouse_events(receiver: Id, _sel: Sel) -> u8 {
++    u8::from(window_of(receiver).ignores_mouse_events != 0)
++}
++
++unsafe extern "C" fn set_ignores_mouse_events(receiver: Id, _sel: Sel, flag: u8) {
++    window_of(receiver).ignores_mouse_events = usize::from(flag != 0);
++    apply_ignores_mouse_events(receiver);
++}
++
 +/// Whether `sdl` belongs to a window the guest made non-opaque.
 +pub fn shows_alpha(sdl: sdl3::Window) -> bool {
 +    let object = window_for(sdl);
@@ -6162,7 +8821,20 @@ index 484056dd..db80e0d0 100644
  unsafe extern "C" fn set_titlebar_transparent(receiver: Id, _sel: Sel, flag: u8) {
      window_of(receiver).titlebar_transparent = usize::from(flag != 0);
  }
-@@ -4060,8 +4173,8 @@ pub(crate) fn install() {
+@@ -4051,6 +4364,12 @@ pub(crate) fn install() {
+             c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+         "convertRectFromBacking:" => convert_rect_from_backing,
+             c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
++        "convertPointToBacking:" => convert_point_to_backing,
++            c"{CGPoint=dd}32@0:8{CGPoint=dd}16";
++        "convertPointFromBacking:" => convert_point_from_backing,
++            c"{CGPoint=dd}32@0:8{CGPoint=dd}16";
++        "convertSizeToBacking:" => convert_size_to_backing, c"{CGSize=dd}32@0:8{CGSize=dd}16";
++        "convertSizeFromBacking:" => convert_size_from_backing, c"{CGSize=dd}32@0:8{CGSize=dd}16";
+         "backgroundColor" => background_color, c"@16@0:8";
+         "setBackgroundColor:" => set_background_color, c"v24@0:8@16";
+         "acceptsMouseMovedEvents" => accepts_mouse_moved, c"c16@0:8";
+@@ -4060,8 +4379,8 @@ pub(crate) fn install() {
          "styleMask" => style_mask, c"Q16@0:8";
          "setStyleMask:" => set_style_mask, c"v24@0:8Q16";
          "setReleasedWhenClosed:" => ignored_flag, c"v20@0:8c16";
@@ -6173,7 +8845,7 @@ index 484056dd..db80e0d0 100644
          "setHidesOnDeactivate:" => set_hides_on_deactivate, c"v20@0:8c16";
          "hidesOnDeactivate" => hides_on_deactivate, c"c16@0:8";
          "setExcludedFromWindowsMenu:" => set_excluded_from_windows_menu, c"v20@0:8c16";
-@@ -4100,6 +4213,8 @@ pub(crate) fn install() {
+@@ -4100,6 +4419,8 @@ pub(crate) fn install() {
          // keeps SDL's window setup from failing on it.
          "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
          "unregisterDraggedTypes" => ignored, c"v16@0:8";
@@ -6182,7 +8854,23 @@ index 484056dd..db80e0d0 100644
          // The window is always presented in the host's colour space; SDL 1.2 sets sRGB.
          "setColorSpace:" => ignored_object, c"v24@0:8@16";
          // No shadow is drawn, so there is none to recompute.
-@@ -4134,6 +4249,18 @@ pub(crate) fn install() {
+@@ -4114,7 +4435,7 @@ pub(crate) fn install() {
+         "setRepresentedFilename:" => set_represented_filename, c"v24@0:8@16";
+         "representedURL" => represented_url, c"@16@0:8";
+         "setRepresentedURL:" => set_represented_url, c"v24@0:8@16";
+-        "ignoresMouseEvents" => no, c"c16@0:8";
++        "ignoresMouseEvents" => ignores_mouse_events, c"c16@0:8";
+         "toolbar" => nil, c"@16@0:8";
+         "depthLimit" => zero_depth, c"i16@0:8";
+         "setDepthLimit:" => ignored_depth, c"v20@0:8i16";
+@@ -4128,12 +4449,24 @@ pub(crate) fn install() {
+         "setMovable:" => set_movable, c"v20@0:8c16";
+         "isMovable" => is_movable, c"c16@0:8";
+         "performWindowDragWithEvent:" => perform_window_drag_with_event, c"v24@0:8@16";
+-        "setIgnoresMouseEvents:" => ignored_flag, c"v20@0:8c16";
++        "setIgnoresMouseEvents:" => set_ignores_mouse_events, c"v20@0:8c16";
+         "collectionBehavior" => collection_behavior, c"Q16@0:8";
+         "setCollectionBehavior:" => set_collection_behavior, c"v24@0:8Q16";
          "firstResponder" => first_responder, c"@16@0:8";
          "makeFirstResponder:" => make_first_responder, c"c24@0:8@16";
          "initialFirstResponder" => initial_first_responder, c"@16@0:8";
@@ -6201,7 +8889,7 @@ index 484056dd..db80e0d0 100644
          "nextResponder" => next_responder, c"@16@0:8";
          "setNextResponder:" => set_next_responder, c"v24@0:8@16";
          "setInitialFirstResponder:" => set_initial_first_responder, c"v24@0:8@16";
-@@ -4594,6 +4721,90 @@ mod tests {
+@@ -4594,6 +4927,165 @@ mod tests {
  
      /// A view that outlives its window must not answer `-window` with it:
      /// Studio's dock panels are freed while Qt still holds their views.
@@ -6289,9 +8977,131 @@ index 484056dd..db80e0d0 100644
 +        objc::arc::release(window);
 +    }
 +
++    #[test]
++    fn full_size_content_view_passes_clicks_through_plain_titlebar_accessory_spacer_to_content_view()
++    {
++        crate::bootstrap();
++        let make_view = |class_name: &std::ffi::CStr, frame: NSRect| -> Id {
++            let class = objc::class::lookup(class_name).unwrap();
++            let view = objc::object::create_instance(class, 0);
++            unsafe {
++                let f: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
++                    std::mem::transmute(objc::msg::entry());
++                f(view, objc::sel::get("initWithFrame:"), frame)
++            }
++        };
++        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
++        let content = make_view(c"NSView", NSRect::default());
++        let accessory_view = make_view(
++            c"NSView",
++            NSRect {
++                origin: NSPoint::default(),
++                size: NSSize {
++                    width: 0.0,
++                    height: 36.0,
++                },
++            },
++        );
++        let controller = objc::object::create_instance(
++            objc::class::lookup(c"NSTitlebarAccessoryViewController").unwrap(),
++            0,
++        );
++        unsafe {
++            set_content_view(window, objc::sel::get("setContentView:"), content);
++            let init: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
++            let controller = init(controller, objc::sel::get("init"));
++            send_view(controller, "setView:", accessory_view);
++            insert_titlebar_accessory(
++                window,
++                objc::sel::get("insertTitlebarAccessoryViewController:atIndex:"),
++                controller,
++                0,
++            );
++        }
++        let size = NSSize {
++            width: 800.0,
++            height: 600.0,
++        };
++        window_of(window).style_mask = style::TITLED | style::RESIZABLE | style::FULL_SIZE_CONTENT_VIEW;
++        layout_titlebar(window, size);
++
++        // Clicking inside the top 36pt band over a bare NSView spacer must reach contentView.
++        let top_right = NSPoint { x: 750.0, y: 582.0 };
++        let hit = unsafe { crate::view::hit_test(content_view_of(window), top_right) };
++        assert_eq!(hit, content, "bare titlebar spacer must not swallow contentView clicks");
++
++        // Adding an interactive button inside the accessory still receives clicks on its rect.
++        let button = make_view(
++            c"NSButton",
++            NSRect {
++                origin: NSPoint { x: 10.0, y: 4.0 },
++                size: NSSize {
++                    width: 60.0,
++                    height: 28.0,
++                },
++            },
++        );
++        send_view(accessory_view, "addSubview:", button);
++        let on_button = NSPoint { x: 40.0, y: 582.0 };
++        let hit_btn = unsafe { crate::view::hit_test(content_view_of(window), on_button) };
++        assert_eq!(hit_btn, button, "interactive accessory subview must still receive hits");
++        let hit_beside = unsafe { crate::view::hit_test(content_view_of(window), top_right) };
++        assert_eq!(hit_beside, content, "empty space beside accessory button falls through to contentView");
++
++        objc::arc::release(button);
++        objc::arc::release(window);
++    }
++
      #[test]
      fn a_freed_window_leaves_its_content_view_windowless() {
          crate::bootstrap();
+@@ -5515,4 +6007,46 @@ mod tests {
+         assert!(window_of(window).first_responder.is_null());
+         objc::arc::destroy_weak(&mut window_of(window).first_responder);
+     }
++
++    #[test]
++    fn window_background_pixel_honors_subclass_background_color_override() {
++        unsafe extern "C" fn clear_bg(_receiver: Id, _sel: Sel) -> Id {
++            crate::color::named_color("clearColor").expect("clearColor")
++        }
++
++        crate::bootstrap();
++        let base = objc::class::lookup(c"NSWindow").expect("NSWindow");
++        let sub = objc::class::lookup(c"TranslucentOverrideWindow").unwrap_or_else(|| {
++            let cls = objc::class::allocate_pair(Some(base), c"TranslucentOverrideWindow", 0)
++                .expect("TranslucentOverrideWindow");
++            cls.add_method(
++                objc::sel::get("backgroundColor"),
++                clear_bg as objc::class::Imp,
++                c"@16@0:8",
++            );
++            objc::class::register_pair(cls);
++            cls
++        });
++        let win = objc::object::create_instance(sub, 0);
++        // Subclass overrides `-backgroundColor` without calling `-setBackgroundColor:`,
++        // just as Qt's `QNSWindow` does for translucent popups and context menus.
++        assert!(window_of(win).background.is_null());
++        assert_eq!(background_pixel(win), [0, 0, 0, 0]);
++        objc::arc::release(win);
++    }
++
++    #[test]
++    fn ignores_mouse_events_round_trips_on_window() {
++        crate::bootstrap();
++        let win =
++            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
++        unsafe {
++            assert_eq!(ignores_mouse_events(win, objc::sel::get("ignoresMouseEvents")), 0);
++            set_ignores_mouse_events(win, objc::sel::get("setIgnoresMouseEvents:"), 1);
++            assert_eq!(ignores_mouse_events(win, objc::sel::get("ignoresMouseEvents")), 1);
++            set_ignores_mouse_events(win, objc::sel::get("setIgnoresMouseEvents:"), 0);
++            assert_eq!(ignores_mouse_events(win, objc::sel::get("ignoresMouseEvents")), 0);
++        }
++        objc::arc::release(win);
++    }
+ }
 diff --git a/crates/appkit/src/workspace.rs b/crates/appkit/src/workspace.rs
 index f5fe44f7..38554e1b 100644
 --- a/crates/appkit/src/workspace.rs
@@ -6314,6 +9124,1298 @@ index f5fe44f7..38554e1b 100644
          "runningApplications" => workspace_running_applications, c"@16@0:8";
          "launchApplicationAtURL:options:configuration:error:" => launch_application,
              c"@48@0:8@16Q24@32^@40";
+diff --git a/crates/iosurface/Cargo.toml b/crates/iosurface/Cargo.toml
+index 207a12af..05c7e060 100644
+--- a/crates/iosurface/Cargo.toml
++++ b/crates/iosurface/Cargo.toml
+@@ -8,7 +8,10 @@ license.workspace = true
+ [dependencies]
+ exports.workspace = true
+ corefoundation.workspace = true
++darwin.workspace = true
++libc.workspace = true
+ objc.workspace = true
++starnix.workspace = true
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/iosurface/src/lib.rs b/crates/iosurface/src/lib.rs
+index 598debc1..49f6477a 100644
+--- a/crates/iosurface/src/lib.rs
++++ b/crates/iosurface/src/lib.rs
+@@ -13,8 +13,8 @@
+ 
+ #![allow(non_snake_case, clippy::missing_safety_doc)]
+ 
+-use std::alloc::Layout;
+ use std::ffi::c_void;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+ use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock, Weak};
+ 
+@@ -60,6 +60,15 @@ const KEYS: &[(&str, &str)] = &[
+     ("_kIOSurfaceOffset", OFFSET),
+     ("_kIOSurfacePixelFormat", PIXEL_FORMAT),
+     ("_kIOSurfacePlaneInfo", PLANE_INFO),
++    ("_kIOSurfacePlaneWidth", "IOSurfacePlaneWidth"),
++    ("_kIOSurfacePlaneHeight", "IOSurfacePlaneHeight"),
++    ("_kIOSurfacePlaneBytesPerRow", "IOSurfacePlaneBytesPerRow"),
++    (
++        "_kIOSurfacePlaneBytesPerElement",
++        "IOSurfacePlaneBytesPerElement",
++    ),
++    ("_kIOSurfacePlaneOffset", "IOSurfacePlaneOffset"),
++    ("_kIOSurfacePlaneSize", "IOSurfacePlaneSize"),
+     ("_kIOSurfaceCacheMode", "IOSurfaceCacheMode"),
+     ("_kIOSurfaceIsGlobal", "IOSurfaceIsGlobal"),
+     (
+@@ -85,6 +94,32 @@ pub fn data_symbols() -> Vec<(String, u64)> {
+     corefoundation::base::string_globals(KEYS)
+ }
+ 
++const SHARED_MAGIC: u32 = 0x494F_5346; // "IOSF"
++
++/// Shared header stored in page 0 of the surface's backing memory object so
++/// surfaces transferred via `IOSurfaceCreateMachPort` /
++/// `IOSurfaceLookupFromMachPort` share layout metadata, `seed`, and `use_count`
++/// directly across processes alongside the pixel pages starting at offset `PAGE`.
++#[repr(C)]
++struct SharedHeader {
++    magic: u32,
++    id: u32,
++    pixel_format: u32,
++    _pad: u32,
++    width: u64,
++    height: u64,
++    bytes_per_element: u64,
++    bytes_per_row: u64,
++    element_width: u64,
++    element_height: u64,
++    offset: u64,
++    alloc_size: u64,
++    seed: AtomicU32,
++    use_count: AtomicI32,
++}
++
++const _: () = assert!(size_of::<SharedHeader>() <= PAGE);
++
+ #[repr(C)]
+ struct Surface {
+     isa: *const c_void,
+@@ -102,15 +137,22 @@ struct State {
+     pixel_format: u32,
+     offset: usize,
+     alloc_size: usize,
++    fd: OwnedFd,
++    mapping: *mut u8,
+     memory: *mut u8,
+-    layout: Layout,
+-    use_count: AtomicI32,
+-    seed: AtomicU32,
+     cpu_access: Mutex<CpuAccess>,
+     /// `IOSurfaceSetValue`'s pairs, both retained.
+     values: Mutex<Vec<(usize, usize)>>,
+ }
+ 
++impl State {
++    fn header(&self) -> &SharedHeader {
++        // SAFETY: `self.mapping` maps at least `PAGE + self.alloc_size` bytes
++        // with a valid `SharedHeader` initialized in page 0.
++        unsafe { &*(self.mapping as *const SharedHeader) }
++    }
++}
++
+ struct CpuAccess {
+     locks: usize,
+     /// Locks without kIOSurfaceLockReadOnly. Only a writer can leave a
+@@ -119,6 +161,9 @@ struct CpuAccess {
+     /// Advanced as each writer locks, so a copy made outside this mutex can
+     /// tell whether a writer started while it ran.
+     write_epoch: u64,
++    /// Last `SharedHeader::seed` observed in this process, so unlocks performed
++    /// by another process sharing the backing fd invalidate cached snapshots.
++    last_seed: u32,
+     /// Independent of the public 32-bit seed, which can wrap.
+     generation: Option<u64>,
+     /// Replaced when a revalidation finds bytes written without a lock, which
+@@ -130,8 +175,9 @@ struct CpuAccess {
+ 
+ impl Drop for State {
+     fn drop(&mut self) {
+-        // SAFETY: allocated in `IOSurfaceCreate` with exactly this layout.
+-        unsafe { std::alloc::dealloc(self.memory, self.layout) };
++        // SAFETY: mapped in `IOSurfaceCreate` or `IOSurfaceLookupFromMachPort`
++        // with size `PAGE + self.alloc_size`.
++        unsafe { libc::munmap(self.mapping.cast::<c_void>(), PAGE + self.alloc_size) };
+         for (key, value) in self
+             .values
+             .get_mut()
+@@ -296,18 +342,55 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
+     let Some(alloc_size) = align_up(requested_size.max(needed), PAGE) else {
+         return std::ptr::null();
+     };
+-    let Ok(layout) = Layout::from_size_align(alloc_size, PAGE) else {
++    let Some(total_size) = PAGE.checked_add(alloc_size) else {
+         return std::ptr::null();
+     };
+-    // SAFETY: a non-zero size, since width and height are positive.
+-    let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+-    if memory.is_null() {
++    let Ok(fd) = starnix::memory::object(total_size as u64) else {
+         return refuse(&format!("{alloc_size} bytes could not be allocated"));
++    };
++    // SAFETY: a freshly allocated shared memory object of `total_size` bytes.
++    let mapping = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            total_size,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            fd.as_raw_fd(),
++            0,
++        )
++    };
++    if mapping == libc::MAP_FAILED {
++        return refuse(&format!("{alloc_size} bytes could not be mapped"));
+     }
++    let mapping = mapping.cast::<u8>();
++    // SAFETY: `total_size = PAGE + alloc_size`, so `mapping.add(PAGE)` is in bounds.
++    let memory = unsafe { mapping.add(PAGE) };
+     let pixel_format = number(properties, PIXEL_FORMAT).map_or(0, |v| v as u32);
+ 
+     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
++    // SAFETY: page 0 is zeroed and at least `size_of::<SharedHeader>()` bytes.
++    unsafe {
++        std::ptr::write(
++            mapping.cast::<SharedHeader>(),
++            SharedHeader {
++                magic: SHARED_MAGIC,
++                id,
++                pixel_format,
++                _pad: 0,
++                width: width as u64,
++                height: height as u64,
++                bytes_per_element: bytes_per_element as u64,
++                bytes_per_row: bytes_per_row as u64,
++                element_width: element_width as u64,
++                element_height: element_height as u64,
++                offset: offset as u64,
++                alloc_size: alloc_size as u64,
++                seed: AtomicU32::new(0),
++                use_count: AtomicI32::new(0),
++            },
++        );
++    }
+     // SAFETY: `Surface` is the registered layout.
+     let surface = unsafe { corefoundation::base::allocate::<Surface>(class()) };
+     // SAFETY: a fresh, zeroed allocation whose state is written once here.
+@@ -325,14 +408,14 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
+                 pixel_format,
+                 offset,
+                 alloc_size,
++                fd,
++                mapping,
+                 memory,
+-                layout,
+-                use_count: AtomicI32::new(0),
+-                seed: AtomicU32::new(0),
+                 cpu_access: Mutex::new(CpuAccess {
+                     locks: 0,
+                     writers: 0,
+                     write_epoch: 0,
++                    last_seed: 0,
+                     generation: Some(0),
+                     identity: Arc::new(()),
+                     cached: None,
+@@ -347,6 +430,158 @@ pub unsafe extern "C" fn IOSurfaceCreate(properties: CFTypeRef) -> CFTypeRef {
+     surface as CFTypeRef
+ }
+ 
++/// `mach_port_t IOSurfaceCreateMachPort(IOSurfaceRef buffer)`: a Mach send right
++/// referencing this surface's backing memory object, transferable via `mach_msg`
++/// and resolved by `IOSurfaceLookupFromMachPort`.
++pub unsafe extern "C" fn IOSurfaceCreateMachPort(surface: CFTypeRef) -> u32 {
++    let Some(s) = state(surface) else {
++        return 0;
++    };
++    let mut port = 0u32;
++    // SAFETY: `s.fd` is a valid shared memory descriptor; `port` is a writable local.
++    let rc = unsafe { darwin::mach::space::fileport_makeport(s.fd.as_raw_fd(), &mut port) };
++    if rc == 0 { port } else { 0 }
++}
++
++/// `IOSurfaceRef IOSurfaceLookupFromMachPort(mach_port_t port)`: retained
++/// `IOSurface` mapping the same shared pixels, seed, and use count as the sender.
++pub unsafe extern "C" fn IOSurfaceLookupFromMachPort(port: u32) -> CFTypeRef {
++    if port == 0 {
++        return std::ptr::null();
++    }
++    let raw_fd = darwin::mach::space::fileport_makefd(port);
++    if raw_fd < 0 {
++        return std::ptr::null();
++    }
++    // SAFETY: freshly duplicated descriptor returned by `fileport_makefd`.
++    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
++    // SAFETY: map page 0 read-only first to validate and read the header.
++    let hdr_ptr = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            PAGE,
++            libc::PROT_READ,
++            libc::MAP_SHARED,
++            fd.as_raw_fd(),
++            0,
++        )
++    };
++    if hdr_ptr == libc::MAP_FAILED {
++        return std::ptr::null();
++    }
++    // SAFETY: page 0 is readable and `size_of::<SharedHeader>() <= PAGE`.
++    let (
++        magic,
++        id,
++        pixel_format,
++        width,
++        height,
++        bytes_per_element,
++        bytes_per_row,
++        element_width,
++        element_height,
++        offset,
++        alloc_size,
++        initial_seed,
++    ) = unsafe {
++        let h = &*(hdr_ptr as *const SharedHeader);
++        (
++            h.magic,
++            h.id,
++            h.pixel_format,
++            h.width as usize,
++            h.height as usize,
++            h.bytes_per_element as usize,
++            h.bytes_per_row as usize,
++            h.element_width as usize,
++            h.element_height as usize,
++            h.offset as usize,
++            h.alloc_size as usize,
++            h.seed.load(Ordering::Acquire),
++        )
++    };
++    // SAFETY: temporary header mapping made above.
++    unsafe { libc::munmap(hdr_ptr, PAGE) };
++    if magic != SHARED_MAGIC || width == 0 || height == 0 || alloc_size == 0 {
++        return std::ptr::null();
++    }
++    let Some(total_size) = PAGE.checked_add(alloc_size) else {
++        return std::ptr::null();
++    };
++    // SAFETY: map the full header + pixel pages shared read/write.
++    let mapping = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            total_size,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            fd.as_raw_fd(),
++            0,
++        )
++    };
++    if mapping == libc::MAP_FAILED {
++        return std::ptr::null();
++    }
++    let mapping = mapping.cast::<u8>();
++    // SAFETY: `total_size = PAGE + alloc_size`.
++    let memory = unsafe { mapping.add(PAGE) };
++    // SAFETY: `Surface` is the registered layout.
++    let surface = unsafe { corefoundation::base::allocate::<Surface>(class()) };
++    // SAFETY: freshly allocated `Surface` initialized once here.
++    unsafe {
++        std::ptr::write(
++            &mut (*surface).state,
++            State {
++                id,
++                width,
++                height,
++                bytes_per_element,
++                bytes_per_row,
++                element_width,
++                element_height,
++                pixel_format,
++                offset,
++                alloc_size,
++                fd,
++                mapping,
++                memory,
++                cpu_access: Mutex::new(CpuAccess {
++                    locks: 0,
++                    writers: 0,
++                    write_epoch: 0,
++                    last_seed: initial_seed,
++                    generation: Some(u64::from(initial_seed)),
++                    identity: Arc::new(()),
++                    cached: None,
++                }),
++                values: Mutex::new(Vec::new()),
++            },
++        );
++    }
++    IDS.lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push((id, surface as usize));
++    surface as CFTypeRef
++}
++
++/// `IOReturn IOSurfaceSetPurgeable(IOSurfaceRef, uint32_t newState, uint32_t *oldState)`.
++///
++/// Surfaces here are never purged, so the prior state is always non-volatile (0).
++pub unsafe extern "C" fn IOSurfaceSetPurgeable(
++    surface: CFTypeRef,
++    _new_state: u32,
++    old_state: *mut u32,
++) -> i32 {
++    if state(surface).is_none() {
++        return BAD_ARGUMENT;
++    }
++    if !old_state.is_null() {
++        // SAFETY: caller's out-parameter. `kIOSurfacePurgeableNonVolatile = 0`.
++        unsafe { *old_state = 0 };
++    }
++    SUCCESS
++}
++
+ /// `IOSurfaceRef IOSurfaceLookup(IOSurfaceID)`: retained, as the name's
+ /// "create rule" sibling says.
+ pub unsafe extern "C" fn IOSurfaceLookup(id: u32) -> CFTypeRef {
+@@ -380,7 +615,7 @@ pub unsafe extern "C" fn IOSurfaceLock(surface: CFTypeRef, options: u32, seed: *
+     }
+     if !seed.is_null() {
+         // SAFETY: the caller's out-pointer.
+-        unsafe { *seed = state.seed.load(Ordering::Acquire) };
++        unsafe { *seed = state.header().seed.load(Ordering::Acquire) };
+     }
+     SUCCESS
+ }
+@@ -398,7 +633,12 @@ pub unsafe extern "C" fn IOSurfaceUnlock(surface: CFTypeRef, options: u32, seed:
+     access.locks -= 1;
+     if options & LOCK_READ_ONLY == 0 {
+         access.writers = access.writers.saturating_sub(1);
+-        state.seed.fetch_add(1, Ordering::AcqRel);
++        let new_seed = state
++            .header()
++            .seed
++            .fetch_add(1, Ordering::AcqRel)
++            .wrapping_add(1);
++        access.last_seed = new_seed;
+         access.generation = access.generation.and_then(|n| n.checked_add(1));
+     }
+     if access.locks == 0 {
+@@ -407,13 +647,13 @@ pub unsafe extern "C" fn IOSurfaceUnlock(surface: CFTypeRef, options: u32, seed:
+     }
+     if !seed.is_null() {
+         // SAFETY: the caller's out-pointer.
+-        unsafe { *seed = state.seed.load(Ordering::Acquire) };
++        unsafe { *seed = state.header().seed.load(Ordering::Acquire) };
+     }
+     SUCCESS
+ }
+ 
+ pub unsafe extern "C" fn IOSurfaceGetSeed(surface: CFTypeRef) -> u32 {
+-    state(surface).map_or(0, |s| s.seed.load(Ordering::Acquire))
++    state(surface).map_or(0, |s| s.header().seed.load(Ordering::Acquire))
+ }
+ 
+ pub unsafe extern "C" fn IOSurfaceGetAllocSize(surface: CFTypeRef) -> usize {
+@@ -457,15 +697,66 @@ pub unsafe extern "C" fn IOSurfaceGetBaseAddress(surface: CFTypeRef) -> *mut c_v
+     })
+ }
+ 
++/// Non-planar surfaces report 0 planes on macOS; plane-indexed queries still
++/// return the single plane's layout when `plane == 0`.
++pub unsafe extern "C" fn IOSurfaceGetPlaneCount(_surface: CFTypeRef) -> usize {
++    0
++}
++
++pub unsafe extern "C" fn IOSurfaceGetWidthOfPlane(surface: CFTypeRef, plane: usize) -> usize {
++    match plane {
++        0 => unsafe { IOSurfaceGetWidth(surface) },
++        _ => 0,
++    }
++}
++
++pub unsafe extern "C" fn IOSurfaceGetHeightOfPlane(surface: CFTypeRef, plane: usize) -> usize {
++    match plane {
++        0 => unsafe { IOSurfaceGetHeight(surface) },
++        _ => 0,
++    }
++}
++
++pub unsafe extern "C" fn IOSurfaceGetBytesPerElementOfPlane(
++    surface: CFTypeRef,
++    plane: usize,
++) -> usize {
++    match plane {
++        0 => unsafe { IOSurfaceGetBytesPerElement(surface) },
++        _ => 0,
++    }
++}
++
++pub unsafe extern "C" fn IOSurfaceGetBytesPerRowOfPlane(
++    surface: CFTypeRef,
++    plane: usize,
++) -> usize {
++    match plane {
++        0 => unsafe { IOSurfaceGetBytesPerRow(surface) },
++        _ => 0,
++    }
++}
++
++pub unsafe extern "C" fn IOSurfaceGetBaseAddressOfPlane(
++    surface: CFTypeRef,
++    plane: usize,
++) -> *mut c_void {
++    match plane {
++        0 => unsafe { IOSurfaceGetBaseAddress(surface) },
++        _ => std::ptr::null_mut(),
++    }
++}
++
+ pub unsafe extern "C" fn IOSurfaceIncrementUseCount(surface: CFTypeRef) {
+     if let Some(state) = state(surface) {
+-        state.use_count.fetch_add(1, Ordering::AcqRel);
++        state.header().use_count.fetch_add(1, Ordering::AcqRel);
+     }
+ }
+ 
+ pub unsafe extern "C" fn IOSurfaceDecrementUseCount(surface: CFTypeRef) {
+     if let Some(state) = state(surface) {
+         let _ = state
++            .header()
+             .use_count
+             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                 (n > 0).then(|| n - 1)
+@@ -474,13 +765,13 @@ pub unsafe extern "C" fn IOSurfaceDecrementUseCount(surface: CFTypeRef) {
+ }
+ 
+ pub unsafe extern "C" fn IOSurfaceGetUseCount(surface: CFTypeRef) -> i32 {
+-    state(surface).map_or(0, |s| s.use_count.load(Ordering::Acquire))
++    state(surface).map_or(0, |s| s.header().use_count.load(Ordering::Acquire))
+ }
+ 
+ /// `Boolean IOSurfaceIsInUse(IOSurfaceRef)`: whether anything - here, a
+ /// layer showing it - holds a use count on it.
+ pub unsafe extern "C" fn IOSurfaceIsInUse(surface: CFTypeRef) -> u8 {
+-    u8::from(state(surface).is_some_and(|s| s.use_count.load(Ordering::Acquire) > 0))
++    u8::from(state(surface).is_some_and(|s| s.header().use_count.load(Ordering::Acquire) > 0))
+ }
+ 
+ pub unsafe extern "C" fn IOSurfaceSetValue(surface: CFTypeRef, key: CFTypeRef, value: CFTypeRef) {
+@@ -731,11 +1022,24 @@ fn packed_layout(s: &State) -> Result<(usize, usize), SnapshotError> {
+     Ok((row_bytes, length))
+ }
+ 
++/// Advance local generation and invalidate cached snapshots whenever another
++/// handle (or another process mapping the same fd) incremented the shared seed.
++fn sync_external_seed(s: &State, access: &mut CpuAccess) {
++    let current = s.header().seed.load(Ordering::Acquire);
++    if current != access.last_seed {
++        access.last_seed = current;
++        access.generation = access.generation.and_then(|n| n.checked_add(1));
++        access.identity = Arc::new(());
++        access.cached = None;
++    }
++}
++
+ /// Capture completed publication metadata without copying the pixel buffer.
+ /// The caller holds a reference to `object`.
+ pub fn publication(object: CFTypeRef) -> Result<Publication, SnapshotError> {
+     let s = state(object).ok_or(SnapshotError::Unsupported)?;
+-    let access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
++    let mut access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
++    sync_external_seed(s, &mut access);
+     if access.writers != 0 {
+         return Err(SnapshotError::Busy);
+     }
+@@ -750,7 +1054,8 @@ fn is_current(object: CFTypeRef, identity: &Arc<()>, generation: u64) -> bool {
+     let Some(s) = state(object) else {
+         return false;
+     };
+-    let access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
++    let mut access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
++    sync_external_seed(s, &mut access);
+     access.writers == 0
+         && access.generation == Some(generation)
+         && Arc::ptr_eq(&access.identity, identity)
+@@ -772,7 +1077,8 @@ struct Gate {
+ }
+ 
+ fn open_gate(s: &State) -> Result<Gate, SnapshotError> {
+-    let access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
++    let mut access = s.cpu_access.lock().unwrap_or_else(|e| e.into_inner());
++    sync_external_seed(s, &mut access);
+     if access.writers != 0 {
+         return Err(SnapshotError::Busy);
+     }
+@@ -952,6 +1258,9 @@ exports::exports! {
+     functions {
+         "IOSurfaceCreate" => IOSurfaceCreate,
+         "IOSurfaceLookup" => IOSurfaceLookup,
++        "IOSurfaceCreateMachPort" => IOSurfaceCreateMachPort,
++        "IOSurfaceLookupFromMachPort" => IOSurfaceLookupFromMachPort,
++        "IOSurfaceSetPurgeable" => IOSurfaceSetPurgeable,
+         "IOSurfaceGetID" => IOSurfaceGetID,
+         "IOSurfaceGetTypeID" => IOSurfaceGetTypeID,
+         "IOSurfaceLock" => IOSurfaceLock,
+@@ -966,6 +1275,12 @@ exports::exports! {
+         "IOSurfaceGetElementHeight" => IOSurfaceGetElementHeight,
+         "IOSurfaceGetPixelFormat" => IOSurfaceGetPixelFormat,
+         "IOSurfaceGetBaseAddress" => IOSurfaceGetBaseAddress,
++        "IOSurfaceGetPlaneCount" => IOSurfaceGetPlaneCount,
++        "IOSurfaceGetWidthOfPlane" => IOSurfaceGetWidthOfPlane,
++        "IOSurfaceGetHeightOfPlane" => IOSurfaceGetHeightOfPlane,
++        "IOSurfaceGetBytesPerElementOfPlane" => IOSurfaceGetBytesPerElementOfPlane,
++        "IOSurfaceGetBytesPerRowOfPlane" => IOSurfaceGetBytesPerRowOfPlane,
++        "IOSurfaceGetBaseAddressOfPlane" => IOSurfaceGetBaseAddressOfPlane,
+         "IOSurfaceIncrementUseCount" => IOSurfaceIncrementUseCount,
+         "IOSurfaceDecrementUseCount" => IOSurfaceDecrementUseCount,
+         "IOSurfaceGetUseCount" => IOSurfaceGetUseCount,
+diff --git a/crates/iosurface/src/tests.rs b/crates/iosurface/src/tests.rs
+index abacc683..3990ba4b 100644
+--- a/crates/iosurface/src/tests.rs
++++ b/crates/iosurface/src/tests.rs
+@@ -292,6 +292,7 @@ fn seed_wrap_does_not_reuse_an_old_snapshot() {
+     let before = unsafe { snapshot(surface, None).unwrap() };
+     state(surface)
+         .unwrap()
++        .header()
+         .seed
+         .store(u32::MAX, Ordering::Release);
+     publish_pixels(surface, 2);
+@@ -461,3 +462,68 @@ fn the_cached_image_goes_with_its_last_holder() {
+     assert_eq!(again.bytes()[..4], [8; 4]);
+     unsafe { corefoundation::api::CFRelease(surface) };
+ }
++
++#[test]
++fn single_plane_surface_plane_queries_return_plane_zero_layout() {
++    let surface = bgra(16, 8);
++    unsafe {
++        assert_eq!(IOSurfaceGetPlaneCount(surface), 0);
++        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 0), 16);
++        assert_eq!(IOSurfaceGetHeightOfPlane(surface, 0), 8);
++        assert_eq!(IOSurfaceGetBytesPerElementOfPlane(surface, 0), 4);
++        assert_eq!(
++            IOSurfaceGetBytesPerRowOfPlane(surface, 0),
++            IOSurfaceGetBytesPerRow(surface)
++        );
++        assert_eq!(
++            IOSurfaceGetBaseAddressOfPlane(surface, 0),
++            IOSurfaceGetBaseAddress(surface)
++        );
++        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 1), 0);
++        assert_eq!(IOSurfaceGetBytesPerRowOfPlane(surface, 1), 0);
++        assert!(IOSurfaceGetBaseAddressOfPlane(surface, 1).is_null());
++        corefoundation::api::CFRelease(surface);
++    }
++}
++
++#[test]
++fn mach_port_round_trip_shares_pixels_seed_use_count_and_invalidates_snapshots() {
++    let original = bgra(4, 2);
++    publish_pixels(original, 0x11);
++    unsafe {
++        let port = IOSurfaceCreateMachPort(original);
++        assert_ne!(port, 0);
++        let peer = IOSurfaceLookupFromMachPort(port);
++        assert!(!peer.is_null());
++        assert_eq!(IOSurfaceGetID(peer), IOSurfaceGetID(original));
++        assert_eq!(IOSurfaceGetWidth(peer), 4);
++        assert_eq!(IOSurfaceGetHeight(peer), 2);
++        assert_eq!(IOSurfaceGetBytesPerRow(peer), IOSurfaceGetBytesPerRow(original));
++        assert_eq!(IOSurfaceGetSeed(peer), IOSurfaceGetSeed(original));
++
++        let snap1 = snapshot(peer, None).expect("initial peer snapshot");
++        assert_eq!(snap1.bytes(), &[0x11; 32]);
++        assert!(snapshot_is_current(peer, &snap1));
++
++        // Writing through the original handle updates shared pixels & seed
++        // and invalidates the peer's cached snapshot.
++        publish_pixels(original, 0x22);
++        assert!(!snapshot_is_current(peer, &snap1));
++        let snap2 = snapshot(peer, Some(&snap1)).expect("updated peer snapshot");
++        assert_eq!(snap2.bytes(), &[0x22; 32]);
++
++        // Use count is shared across both handles.
++        IOSurfaceIncrementUseCount(original);
++        assert_eq!(IOSurfaceGetUseCount(peer), 1);
++        IOSurfaceDecrementUseCount(peer);
++        assert_eq!(IOSurfaceGetUseCount(original), 0);
++
++        let mut old_state = 99u32;
++        assert_eq!(IOSurfaceSetPurgeable(peer, 1, &mut old_state), SUCCESS);
++        assert_eq!(old_state, 0);
++
++        darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port);
++        corefoundation::api::CFRelease(peer);
++        corefoundation::api::CFRelease(original);
++    }
++}
+diff --git a/crates/objc/src/lib.rs b/crates/objc/src/lib.rs
+index d32ef353..74ae3f64 100644
+--- a/crates/objc/src/lib.rs
++++ b/crates/objc/src/lib.rs
+@@ -190,6 +190,8 @@ exports::exports! {
+         "objc_msgSend_stret" => msg::entry_stret() as usize as u64,
+         "objc_msgSendSuper_stret" => msg::entry_super_stret() as usize as u64,
+         "objc_msgSendSuper2_stret" => msg::entry_super2_stret() as usize as u64,
++        "_objc_msgForward" => msg::forward() as usize as u64,
++        "_objc_msgForward_stret" => msg::forward_stret() as usize as u64,
+         #[cfg(target_arch = "x86_64")]
+         "objc_msgSend_fixup" => msg::msg_send_fixup,
+         #[cfg(target_arch = "x86_64")]
+diff --git a/crates/objc/src/msg.rs b/crates/objc/src/msg.rs
+index cd9cee86..49599bfb 100644
+--- a/crates/objc/src/msg.rs
++++ b/crates/objc/src/msg.rs
+@@ -16,18 +16,15 @@ use crate::sel::Sel;
+ /// `receiver` must be a non-null object pointer, and `slot` null or the
+ /// trampoline's saved receiver.
+ unsafe extern "C" fn lookup(receiver: Id, sel: Sel, slot: *mut Id) -> *const c_void {
+-    let refused = match logging_unrecognised() {
+-        true => unrecognised_logged as *const c_void,
+-        false => unrecognised as *const c_void,
+-    };
+     let generation = crate::class::generation();
+     // SAFETY: the caller's obligations.
+     let resolved = unsafe { resolve(receiver, sel, slot) };
+     if let Some(imp) = resolved {
+         // SAFETY: as above.
+         unsafe { sends::remember(receiver, sel, slot, imp, generation) };
++        return imp;
+     }
+-    resolved.unwrap_or(refused)
++    forward()
+ }
+ 
+ /// Every send [`msg_send`] resolved, cached by the receiver's class and the
+@@ -185,10 +182,18 @@ unsafe fn resolve(receiver: Id, sel: Sel, slot: *mut Id) -> Option<*const c_void
+         }
+         let target = unsafe { forwarding_target(class, receiver, sel) };
+         if target.is_null() || target == receiver || slot.is_null() {
++            if !slot.is_null() {
++                // SAFETY: the trampoline's spill slot, by the caller.
++                unsafe { *slot = receiver };
++            }
+             return None;
+         }
+         receiver = target;
+     }
++    if !slot.is_null() {
++        // SAFETY: the trampoline's spill slot, by the caller.
++        unsafe { *slot = receiver };
++    }
+     None
+ }
+ 
+@@ -264,18 +269,332 @@ unsafe extern "C" fn unrecognised(receiver: Id, sel: Sel) -> ! {
+     crate::fail!("{line}");
+ }
+ 
+-/// The `IMP` a message nothing answers resolves to, for a caller that asked for
+-/// one rather than sent the message - `-methodForSelector:` and the
+-/// `-performSelector:` family.
++/// Captured ABI state at entry to `_objc_msgForward` / `_objc_msgForward_stret`,
++/// handed to the registered Foundation forwarding handler (`NSInvocation`).
++#[cfg(target_arch = "x86_64")]
++#[repr(C, align(16))]
++pub struct ForwardFrame {
++    pub xmm: [[u64; 2]; 8],
++    pub gpr: [u64; 6],
++    pub stack_args: *const u8,
++    pub is_stret: u64,
++    pub ret_rax: u64,
++    pub ret_rdx: u64,
++    pub ret_xmm0: [u64; 2],
++    pub ret_xmm1: [u64; 2],
++}
++
++#[cfg(target_arch = "x86_64")]
++const _: () = {
++    assert!(std::mem::offset_of!(ForwardFrame, xmm) == 0);
++    assert!(std::mem::offset_of!(ForwardFrame, gpr) == 128);
++    assert!(std::mem::offset_of!(ForwardFrame, stack_args) == 176);
++    assert!(std::mem::offset_of!(ForwardFrame, is_stret) == 184);
++    assert!(std::mem::offset_of!(ForwardFrame, ret_rax) == 192);
++    assert!(std::mem::offset_of!(ForwardFrame, ret_rdx) == 200);
++    assert!(std::mem::offset_of!(ForwardFrame, ret_xmm0) == 208);
++    assert!(std::mem::offset_of!(ForwardFrame, ret_xmm1) == 224);
++    assert!(std::mem::size_of::<ForwardFrame>() == 240);
++};
++
++#[cfg(target_arch = "x86_64")]
++impl ForwardFrame {
++    pub fn receiver_and_sel(&self) -> (Id, Sel) {
++        if self.is_stret != 0 {
++            (self.gpr[1] as Id, self.gpr[2] as Sel)
++        } else {
++            (self.gpr[0] as Id, self.gpr[1] as Sel)
++        }
++    }
++}
++
++/// Outgoing ABI call frame used by `NSInvocation`'s `-invoke` to call
++/// `objc_msgSend` / `objc_msgSend_stret` with arbitrary register and stack args.
++#[cfg(target_arch = "x86_64")]
++#[repr(C, align(16))]
++pub struct InvokeCall {
++    pub func: *const c_void,
++    pub gpr: [u64; 6],
++    pub stack_ptr: *const u64,
++    pub stack_count: usize,
++    pub _pad: u64,
++    pub xmm: [[u64; 2]; 8],
++    pub ret_rax: u64,
++    pub ret_rdx: u64,
++    pub ret_xmm0: [u64; 2],
++    pub ret_xmm1: [u64; 2],
++}
++
++#[cfg(target_arch = "x86_64")]
++const _: () = {
++    assert!(std::mem::offset_of!(InvokeCall, func) == 0);
++    assert!(std::mem::offset_of!(InvokeCall, gpr) == 8);
++    assert!(std::mem::offset_of!(InvokeCall, stack_ptr) == 56);
++    assert!(std::mem::offset_of!(InvokeCall, stack_count) == 64);
++    assert!(std::mem::offset_of!(InvokeCall, xmm) == 80);
++    assert!(std::mem::offset_of!(InvokeCall, ret_rax) == 208);
++    assert!(std::mem::offset_of!(InvokeCall, ret_rdx) == 216);
++    assert!(std::mem::offset_of!(InvokeCall, ret_xmm0) == 224);
++    assert!(std::mem::offset_of!(InvokeCall, ret_xmm1) == 240);
++    assert!(std::mem::size_of::<InvokeCall>() == 256);
++};
++
++#[cfg(target_arch = "aarch64")]
++#[repr(C, align(16))]
++pub struct ForwardFrame {
++    pub q: [[u64; 2]; 8],
++    pub x: [u64; 9],
++    pub stack_args: *const u8,
++    pub ret_x: [u64; 2],
++    pub ret_q: [[u64; 2]; 4],
++}
++
++#[cfg(target_arch = "aarch64")]
++impl ForwardFrame {
++    pub fn receiver_and_sel(&self) -> (Id, Sel) {
++        (self.x[0] as Id, self.x[1] as Sel)
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++#[repr(C, align(16))]
++pub struct InvokeCall {
++    pub func: *const c_void,
++    pub x: [u64; 9],
++    pub stack_ptr: *const u64,
++    pub stack_count: usize,
++    pub q: [[u64; 2]; 8],
++    pub ret_x: [u64; 2],
++    pub ret_q: [[u64; 2]; 4],
++}
++
++/// Callback installed by Foundation to perform full Objective-C message
++/// forwarding (`-methodSignatureForSelector:` + `NSInvocation` + `-forwardInvocation:`).
++/// Returns `true` if the receiver handled the message and populated `frame`'s
++/// return registers / struct return buffer.
++pub type ForwardHandler = unsafe fn(*mut ForwardFrame) -> bool;
++
++static FORWARD_HANDLER: AtomicUsize = AtomicUsize::new(0);
++
++/// Install the Foundation forwarding handler.
++pub fn set_forward_handler(handler: ForwardHandler) {
++    FORWARD_HANDLER.store(handler as usize, Ordering::Release);
++}
++
++#[cfg(target_arch = "x86_64")]
++unsafe extern "C" fn forward_dispatch(frame: *mut ForwardFrame) {
++    // SAFETY: `frame` was allocated and populated on `forward_trampoline`'s stack.
++    let f = unsafe { &mut *frame };
++    let (receiver, sel) = f.receiver_and_sel();
++    if f.is_stret != 0 {
++        // System V x86-64 ABI requires returning the hidden buffer pointer in `rax`.
++        f.ret_rax = f.gpr[0];
++    }
++    let handler = FORWARD_HANDLER.load(Ordering::Acquire);
++    if handler != 0 {
++        // SAFETY: installed via `set_forward_handler`.
++        let handle: ForwardHandler = unsafe { std::mem::transmute(handler) };
++        if unsafe { handle(frame) } {
++            return;
++        }
++    }
++    if logging_unrecognised() {
++        // SAFETY: `receiver` is live.
++        unsafe { unrecognised_logged(receiver, sel) };
++        return;
++    }
++    let dnr = crate::sel::get("doesNotRecognizeSelector:");
++    if sel != dnr {
++        if let Some(method) =
++            unsafe { crate::object::class_of(receiver) }.and_then(|c| c.method(dnr))
++        {
++            // SAFETY: `-doesNotRecognizeSelector:` is `void (id, SEL, SEL)`.
++            let call: unsafe extern "C" fn(Id, Sel, Sel) =
++                unsafe { std::mem::transmute(method.implementation()) };
++            unsafe { call(receiver, dnr, sel) };
++            return;
++        }
++    }
++    // SAFETY: `receiver` is live.
++    unsafe { unrecognised(receiver, sel) };
++}
++
++#[cfg(target_arch = "x86_64")]
++#[unsafe(naked)]
++unsafe extern "C" fn forward_trampoline() {
++    core::arch::naked_asm!(
++        "push    rbp",
++        "mov     rbp, rsp",
++        "sub     rsp, 240",
++        "movaps  [rsp + 0], xmm0",
++        "movaps  [rsp + 16], xmm1",
++        "movaps  [rsp + 32], xmm2",
++        "movaps  [rsp + 48], xmm3",
++        "movaps  [rsp + 64], xmm4",
++        "movaps  [rsp + 80], xmm5",
++        "movaps  [rsp + 96], xmm6",
++        "movaps  [rsp + 112], xmm7",
++        "mov     [rsp + 128], rdi",
++        "mov     [rsp + 136], rsi",
++        "mov     [rsp + 144], rdx",
++        "mov     [rsp + 152], rcx",
++        "mov     [rsp + 160], r8",
++        "mov     [rsp + 168], r9",
++        "lea     rax, [rbp + 16]",
++        "mov     [rsp + 176], rax",
++        "mov     qword ptr [rsp + 184], 0",
++        "mov     qword ptr [rsp + 192], 0",
++        "mov     qword ptr [rsp + 200], 0",
++        "xorps   xmm0, xmm0",
++        "movaps  [rsp + 208], xmm0",
++        "movaps  [rsp + 224], xmm0",
++        "mov     rdi, rsp",
++        "call    {dispatch}",
++        "mov     rax, [rsp + 192]",
++        "mov     rdx, [rsp + 200]",
++        "movaps  xmm0, [rsp + 208]",
++        "movaps  xmm1, [rsp + 224]",
++        "add     rsp, 240",
++        "pop     rbp",
++        "ret",
++        dispatch = sym forward_dispatch,
++    )
++}
++
++#[cfg(target_arch = "x86_64")]
++#[unsafe(naked)]
++unsafe extern "C" fn forward_stret_trampoline() {
++    core::arch::naked_asm!(
++        "push    rbp",
++        "mov     rbp, rsp",
++        "sub     rsp, 240",
++        "movaps  [rsp + 0], xmm0",
++        "movaps  [rsp + 16], xmm1",
++        "movaps  [rsp + 32], xmm2",
++        "movaps  [rsp + 48], xmm3",
++        "movaps  [rsp + 64], xmm4",
++        "movaps  [rsp + 80], xmm5",
++        "movaps  [rsp + 96], xmm6",
++        "movaps  [rsp + 112], xmm7",
++        "mov     [rsp + 128], rdi",
++        "mov     [rsp + 136], rsi",
++        "mov     [rsp + 144], rdx",
++        "mov     [rsp + 152], rcx",
++        "mov     [rsp + 160], r8",
++        "mov     [rsp + 168], r9",
++        "lea     rax, [rbp + 16]",
++        "mov     [rsp + 176], rax",
++        "mov     qword ptr [rsp + 184], 1",
++        "mov     [rsp + 192], rdi",
++        "mov     qword ptr [rsp + 200], 0",
++        "xorps   xmm0, xmm0",
++        "movaps  [rsp + 208], xmm0",
++        "movaps  [rsp + 224], xmm0",
++        "mov     rdi, rsp",
++        "call    {dispatch}",
++        "mov     rax, [rsp + 192]",
++        "mov     rdx, [rsp + 200]",
++        "movaps  xmm0, [rsp + 208]",
++        "movaps  xmm1, [rsp + 224]",
++        "add     rsp, 240",
++        "pop     rbp",
++        "ret",
++        dispatch = sym forward_dispatch,
++    )
++}
++
++#[cfg(target_arch = "x86_64")]
++#[unsafe(naked)]
++unsafe extern "C" fn invoke_trampoline(_call: *mut InvokeCall) {
++    core::arch::naked_asm!(
++        "push    rbp",
++        "mov     rbp, rsp",
++        "push    rbx",
++        "sub     rsp, 8",
++        "mov     rbx, rdi",
++        "mov     rcx, [rbx + 64]",
++        "test    rcx, rcx",
++        "jz      2f",
++        "lea     rax, [rcx + 1]",
++        "and     rax, -2",
++        "shl     rax, 3",
++        "sub     rsp, rax",
++        "mov     rsi, [rbx + 56]",
++        "mov     rdi, rsp",
++        "cld",
++        "rep     movsq",
++        "2:",
++        "movaps  xmm0, [rbx + 80]",
++        "movaps  xmm1, [rbx + 96]",
++        "movaps  xmm2, [rbx + 112]",
++        "movaps  xmm3, [rbx + 128]",
++        "movaps  xmm4, [rbx + 144]",
++        "movaps  xmm5, [rbx + 160]",
++        "movaps  xmm6, [rbx + 176]",
++        "movaps  xmm7, [rbx + 192]",
++        "mov     rdi, [rbx + 8]",
++        "mov     rsi, [rbx + 16]",
++        "mov     rdx, [rbx + 24]",
++        "mov     rcx, [rbx + 32]",
++        "mov     r8,  [rbx + 40]",
++        "mov     r9,  [rbx + 48]",
++        "mov     eax, 8",
++        "call    qword ptr [rbx + 0]",
++        "mov     [rbx + 208], rax",
++        "mov     [rbx + 216], rdx",
++        "movaps  [rbx + 224], xmm0",
++        "movaps  [rbx + 240], xmm1",
++        "lea     rsp, [rbp - 8]",
++        "pop     rbx",
++        "pop     rbp",
++        "ret",
++    )
++}
++
++/// Invoke `call.func` using the arguments packed into `call`, writing the
++/// callee's return registers back into `call`.
++///
++/// # Safety
++///
++/// `call` must be a valid `InvokeCall` whose `func` matches the packed ABI.
++#[cfg(target_arch = "x86_64")]
++pub unsafe fn invoke(call: *mut InvokeCall) {
++    unsafe { invoke_trampoline(call) };
++}
++
++#[cfg(target_arch = "aarch64")]
++pub unsafe fn invoke(_call: *mut InvokeCall) {
++    crate::fail!("NSInvocation invoke is not yet implemented on aarch64");
++}
++
++/// The `IMP` a message nothing answers resolves to (`_objc_msgForward`).
+ ///
+-/// Never null, and that is the point: a call site handed nil jumps to zero, and
+-/// a null jump reports neither the class nor the selector. This is Apple's
+-/// `_objc_msgForward` position, minus the forwarding machinery - the only thing
+-/// left to do with the message is name it.
++/// Enters the forwarding trampoline, which invokes `-methodSignatureForSelector:`
++/// and `-forwardInvocation:` via the Foundation forwarding handler before
++/// falling back to `-doesNotRecognizeSelector:` / `unrecognised`.
+ pub fn forward() -> *const c_void {
+-    match logging_unrecognised() {
+-        true => unrecognised_logged as *const c_void,
+-        false => unrecognised as *const c_void,
++    #[cfg(target_arch = "x86_64")]
++    {
++        forward_trampoline as *const c_void
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        match logging_unrecognised() {
++            true => unrecognised_logged as *const c_void,
++            false => unrecognised as *const c_void,
++        }
++    }
++}
++
++/// `_objc_msgForward_stret`: the struct-return forwarding trampoline.
++pub fn forward_stret() -> *const c_void {
++    #[cfg(target_arch = "x86_64")]
++    {
++        forward_stret_trampoline as *const c_void
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        forward()
+     }
+ }
+ 
+@@ -286,7 +605,7 @@ pub fn forward() -> *const c_void {
+ /// # Safety
+ ///
+ /// `receiver` is null or a live object.
+-pub(crate) unsafe fn describe_unrecognised(receiver: Id, sel: Sel) -> String {
++pub unsafe fn describe_unrecognised(receiver: Id, sel: Sel) -> String {
+     let class = unsafe { crate::object::class_of(receiver) };
+     let name = class.map_or("nil", |c| c.name_str());
+     let kind = match class.is_some_and(|c| c.is_meta()) {
+@@ -329,22 +648,6 @@ unsafe extern "C" fn unrecognised_logged(receiver: Id, sel: Sel) -> usize {
+     0
+ }
+ 
+-/// [`unrecognised`] for the `_stret` ABI, where the argument registers are one
+-/// place along and the first of them is the caller's return buffer.
+-#[cfg(target_arch = "x86_64")]
+-unsafe extern "C" fn unrecognised_stret(_buffer: *mut c_void, receiver: Id, sel: Sel) -> ! {
+-    // SAFETY: reached only from `lookup_stret`, which was given a live receiver.
+-    unsafe { unrecognised(receiver, sel) }
+-}
+-
+-/// [`unrecognised_logged`] for the `_stret` ABI: the buffer is left as the
+-/// caller set it, which is what messaging nil does to it too.
+-#[cfg(target_arch = "x86_64")]
+-unsafe extern "C" fn unrecognised_stret_logged(_buffer: *mut c_void, receiver: Id, sel: Sel) {
+-    // SAFETY: reached only from `lookup_stret`, which was given a live receiver.
+-    unsafe { unrecognised_logged(receiver, sel) };
+-}
+-
+ /// [`lookup`] for the `_stret` ABI.
+ ///
+ /// # Safety
+@@ -352,12 +655,8 @@ unsafe extern "C" fn unrecognised_stret_logged(_buffer: *mut c_void, receiver: I
+ /// As [`lookup`].
+ #[cfg(target_arch = "x86_64")]
+ unsafe extern "C" fn lookup_stret(receiver: Id, sel: Sel, slot: *mut Id) -> *const c_void {
+-    let refused = match logging_unrecognised() {
+-        true => unrecognised_stret_logged as *const c_void,
+-        false => unrecognised_stret as *const c_void,
+-    };
+     // SAFETY: the caller's obligations.
+-    unsafe { resolve(receiver, sel, slot) }.unwrap_or(refused)
++    unsafe { resolve(receiver, sel, slot) }.unwrap_or_else(forward_stret)
+ }
+ 
+ /// `objc_msgSend`'s address.
+@@ -622,8 +921,8 @@ unsafe extern "C" fn lookup_super(sup: *const Super, sel: Sel) -> *const c_void
+     let sup = unsafe { &*sup };
+     // SAFETY: `class` is a class pointer this runtime handed out, or null.
+     match unsafe { crate::class::from_ptr(sup.class) } {
+-        Some(class) => imp_or_unrecognised(class, sel),
+-        None => unrecognised as *const c_void,
++        Some(class) => imp_or_forward(class, sel),
++        None => forward(),
+     }
+ }
+ 
+@@ -637,15 +936,41 @@ unsafe extern "C" fn lookup_super(sup: *const Super, sel: Sel) -> *const c_void
+ unsafe extern "C" fn lookup_super2(sup: *const Super, sel: Sel) -> *const c_void {
+     let sup = unsafe { &*sup };
+     match unsafe { crate::class::from_ptr(sup.class) }.and_then(|c| c.superclass()) {
+-        Some(class) => imp_or_unrecognised(class, sel),
+-        None => unrecognised as *const c_void,
++        Some(class) => imp_or_forward(class, sel),
++        None => forward(),
++    }
++}
++
++#[cfg(target_arch = "x86_64")]
++unsafe extern "C" fn lookup_super_stret(sup: *const Super, sel: Sel) -> *const c_void {
++    let sup = unsafe { &*sup };
++    match unsafe { crate::class::from_ptr(sup.class) } {
++        Some(class) => imp_or_forward_stret(class, sel),
++        None => forward_stret(),
+     }
+ }
+ 
+-fn imp_or_unrecognised(class: &'static crate::class::Class, sel: Sel) -> *const c_void {
++#[cfg(target_arch = "x86_64")]
++unsafe extern "C" fn lookup_super2_stret(sup: *const Super, sel: Sel) -> *const c_void {
++    let sup = unsafe { &*sup };
++    match unsafe { crate::class::from_ptr(sup.class) }.and_then(|c| c.superclass()) {
++        Some(class) => imp_or_forward_stret(class, sel),
++        None => forward_stret(),
++    }
++}
++
++fn imp_or_forward(class: &'static crate::class::Class, sel: Sel) -> *const c_void {
++    match class.method(sel) {
++        Some(method) => method.implementation(),
++        None => forward(),
++    }
++}
++
++#[cfg(target_arch = "x86_64")]
++fn imp_or_forward_stret(class: &'static crate::class::Class, sel: Sel) -> *const c_void {
+     match class.method(sel) {
+         Some(method) => method.implementation(),
+-        None => unrecognised as *const c_void,
++        None => forward_stret(),
+     }
+ }
+ 
+@@ -868,9 +1193,9 @@ macro_rules! super_stret_trampoline {
+ }
+ 
+ #[cfg(target_arch = "x86_64")]
+-super_stret_trampoline!(msg_send_super_stret, lookup_super);
++super_stret_trampoline!(msg_send_super_stret, lookup_super_stret);
+ #[cfg(target_arch = "x86_64")]
+-super_stret_trampoline!(msg_send_super2_stret, lookup_super2);
++super_stret_trampoline!(msg_send_super2_stret, lookup_super2_stret);
+ 
+ /// Guest `objc_class` structures standing for classes of this runtime, keyed by
+ /// address, with the range they span so the common case is two compares.
+diff --git a/crates/objc/src/protocol.rs b/crates/objc/src/protocol.rs
+index ff23000a..159077b3 100644
+--- a/crates/objc/src/protocol.rs
++++ b/crates/objc/src/protocol.rs
+@@ -77,19 +77,48 @@ impl Protocol {
+ 
+     /// The description of `sel`, or one with two nulls if this protocol has none.
+     ///
+-    /// Two nulls rather than an absence, because that is the shape
++    /// Searches adopted protocols recursively (matching Apple's
++    /// `protocol_getMethodDescription`), with a visited set to guard against
++    /// cycles. Two nulls rather than an absence, because that is the shape
+     /// `protocol_getMethodDescription` returns by value.
+     pub fn method(&self, sel: Sel, required: bool, instance: bool) -> Description {
++        let mut visited = Vec::new();
++        self.method_recursive(sel, required, instance, &mut visited)
++    }
++
++    fn method_recursive(
++        &self,
++        sel: Sel,
++        required: bool,
++        instance: bool,
++        visited: &mut Vec<*const Protocol>,
++    ) -> Description {
++        let ptr = self as *const Protocol;
++        if visited.contains(&ptr) {
++            return Description {
++                sel: std::ptr::null(),
++                types: std::ptr::null(),
++            };
++        }
++        visited.push(ptr);
+         let contents = self.contents.read().unwrap_or_else(|e| e.into_inner());
+-        match contents.methods.get(&(sel as usize, required, instance)) {
+-            Some(types) => Description {
++        if let Some(types) = contents.methods.get(&(sel as usize, required, instance)) {
++            return Description {
+                 sel,
+                 types: types.as_ptr(),
+-            },
+-            None => Description {
+-                sel: std::ptr::null(),
+-                types: std::ptr::null(),
+-            },
++            };
++        }
++        let adopted = contents.adopted.clone();
++        drop(contents);
++        for proto in adopted {
++            let desc = proto.method_recursive(sel, required, instance, visited);
++            if !desc.sel.is_null() {
++                return desc;
++            }
++        }
++        Description {
++            sel: std::ptr::null(),
++            types: std::ptr::null(),
+         }
+     }
+ 
+@@ -234,3 +263,29 @@ pub fn register(protocol: &'static Protocol) {
+         .unwrap_or_else(|e| e.into_inner())
+         .insert(name, protocol);
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn protocol_method_description_finds_inherited_protocol_methods() {
++        let base = allocate(c"RosemaryProtoBase").expect("base");
++        let sel = crate::sel::get("rosemaryInheritedProtoMethod:");
++        base.add_method(sel, c"v24@0:8@16", false, true);
++        register(base);
++
++        let derived = allocate(c"RosemaryProtoDerived").expect("derived");
++        derived.add_protocol(base);
++        register(derived);
++
++        let found = derived.method(sel, false, true);
++        assert_eq!(found.sel, sel);
++        assert!(!found.types.is_null());
++        // SAFETY: `types` is a registered NUL-terminated encoding.
++        assert_eq!(
++            unsafe { CStr::from_ptr(found.types) }.to_bytes(),
++            b"v24@0:8@16"
++        );
++    }
++}
+diff --git a/crates/opengl/src/cgl.rs b/crates/opengl/src/cgl.rs
+index 1bf06d86..38fccbf0 100644
+--- a/crates/opengl/src/cgl.rs
++++ b/crates/opengl/src/cgl.rs
+@@ -15,6 +15,8 @@ type CGLError = i32;
+ const K_CGL_NO_ERROR: CGLError = 0;
+ /// `kCGLBadProperty`: a renderer property this tree cannot answer.
+ const K_CGL_BAD_PROPERTY: CGLError = 10001;
++/// `kCGLBadAttribute`: an unsupported CGL surface binding.
++const K_CGL_BAD_ATTRIBUTE: CGLError = 10002;
+ /// `kCGLBadRendererInfo`: the object is not one of ours, or the index is past
+ /// the end of the list.
+ const K_CGL_BAD_RENDERER_INFO: CGLError = 10003;
+@@ -310,6 +312,28 @@ pub unsafe extern "C" fn CGLDestroyRendererInfo(rend: *mut c_void) -> CGLError {
+     K_CGL_NO_ERROR
+ }
+ 
++/// `CGLError CGLTexImageIOSurface2D(CGLContextObj, GLenum target, GLenum
++/// internal_format, GLsizei width, GLsizei height, GLenum format, GLenum type,
++/// IOSurfaceRef ioSurface, GLuint plane)`
++///
++/// Linux GL contexts have no zero-copy `IOSurface` texture binding; returning
++/// an explicit error lets ANGLE / Chromium fall back cleanly instead of
++/// jumping through an unbound symbol.
++#[allow(clippy::too_many_arguments)]
++pub unsafe extern "C" fn CGLTexImageIOSurface2D(
++    _ctx: *mut c_void,
++    _target: u32,
++    _internal_format: u32,
++    _width: i32,
++    _height: i32,
++    _format: u32,
++    _ty: u32,
++    _io_surface: *mut c_void,
++    _plane: u32,
++) -> CGLError {
++    K_CGL_BAD_ATTRIBUTE
++}
++
+ exports::exports! {
+     functions {
+         "CGLChoosePixelFormat" => context::CGLChoosePixelFormat,
+@@ -335,6 +359,7 @@ exports::exports! {
+         "CGLQueryRendererInfo" => CGLQueryRendererInfo,
+         "CGLDescribeRenderer" => CGLDescribeRenderer,
+         "CGLDestroyRendererInfo" => CGLDestroyRendererInfo,
++        "CGLTexImageIOSurface2D" => CGLTexImageIOSurface2D,
+     }
+ }
+ 
 diff --git a/crates/rosemary/src/abi/table.rs b/crates/rosemary/src/abi/table.rs
 index 8f85a506..afe3790c 100644
 --- a/crates/rosemary/src/abi/table.rs
@@ -6453,10 +10555,37 @@ index 8d6b8e84..95a0de52 100644
          return;
      }
 diff --git a/crates/sdl3/src/lib.rs b/crates/sdl3/src/lib.rs
-index e9f30a3b..e2655a79 100644
+index e9f30a3b..2d6f023a 100644
 --- a/crates/sdl3/src/lib.rs
 +++ b/crates/sdl3/src/lib.rs
-@@ -4261,6 +4261,10 @@ pub mod video {
+@@ -3824,6 +3824,26 @@ pub mod video {
+         }
+     }
+ 
++    /// Make `window` completely ignore pointer input (click-through) or restore
++    /// full-window pointer input. Works on Wayland even under fractional scaling
++    /// because an empty or full-surface input region is scale-invariant.
++    pub fn set_window_ignores_mouse(window: Window, ignores: bool) -> bool {
++        if window.is_null() {
++            return false;
++        }
++        match host_is_wayland() {
++            true => wayland_surface(window).is_some_and(|(_, surface)| match ignores {
++                true => crate::wayland::set_input_region(surface, &[]),
++                false => crate::wayland::clear_input_region(surface),
++            }),
++            false if host_is_x11() => match ignores {
++                true => crate::x11_mask::set_input_region(window, &[]),
++                false => crate::x11_mask::clear_input_region(window),
++            },
++            false => false,
++        }
++    }
++
+     /// The small integer SDL puts in an event to name a window.
+     pub fn window_id(window: Window) -> u32 {
+         let Some(f) = api().and_then(|a| a.SDL_GetWindowID) else {
+@@ -4261,6 +4281,10 @@ pub mod video {
          use super::*;
  
          const NONE: i32 = 0x3038;
@@ -6467,7 +10596,7 @@ index e9f30a3b..e2655a79 100644
          const OPENGL_API: u32 = 0x30A2;
          const CONTEXT_MAJOR_VERSION: i32 = 0x3098;
          const CONTEXT_MINOR_VERSION: i32 = 0x30FB;
-@@ -4277,6 +4281,24 @@ pub mod video {
+@@ -4277,6 +4301,24 @@ pub mod video {
                  *const i32,
              ) -> *mut c_void,
              destroy_context: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
@@ -6492,7 +10621,7 @@ index e9f30a3b..e2655a79 100644
              bind_api: unsafe extern "C" fn(u32) -> u32,
              get_error: unsafe extern "C" fn() -> i32,
          }
-@@ -4337,6 +4359,10 @@ pub mod video {
+@@ -4337,6 +4379,10 @@ pub mod video {
                      get_current_context => c"eglGetCurrentContext",
                      create_context => c"eglCreateContext",
                      destroy_context => c"eglDestroyContext",
@@ -6503,7 +10632,7 @@ index e9f30a3b..e2655a79 100644
                      bind_api => c"eglBindAPI",
                      get_error => c"eglGetError",
                  })
-@@ -4427,6 +4453,142 @@ pub mod video {
+@@ -4427,6 +4473,142 @@ pub mod video {
              // SAFETY: SDL's display and a context this module created.
              unsafe { (egl.destroy_context)(display, context) };
          }
@@ -6646,7 +10775,7 @@ index e9f30a3b..e2655a79 100644
      }
  
      /// A GL entry point by name, which is how the `gl*` imports are satisfied.
-@@ -4525,6 +4687,26 @@ pub mod video {
+@@ -4525,6 +4707,26 @@ pub mod video {
          }
      }
  
@@ -6673,7 +10802,7 @@ index e9f30a3b..e2655a79 100644
      fn refresh_rate_override() -> Option<f32> {
          static RATE: LazyLock<Option<f32>> = LazyLock::new(|| {
              let value = std::env::var("ROSEMARY_SCREEN_REFRESH_RATE").ok()?;
-@@ -5460,6 +5642,17 @@ pub mod video {
+@@ -5460,6 +5662,17 @@ pub mod video {
      ///
      /// False on the virtual desktop too: a window there is placed, stacked
      /// and given the pointer by the desktop, whatever shows the desktop.
@@ -6691,3 +10820,62 @@ index e9f30a3b..e2655a79 100644
      pub fn is_wayland() -> bool {
          !crate::desktop::active() && host_is_wayland()
      }
+diff --git a/crates/sdl3/src/wayland.rs b/crates/sdl3/src/wayland.rs
+index eff950b9..215ccc0c 100644
+--- a/crates/sdl3/src/wayland.rs
++++ b/crates/sdl3/src/wayland.rs
+@@ -397,6 +397,27 @@ pub(crate) fn set_input_region(surface: *mut c_void, rects: &[crate::Rect]) -> b
+     true
+ }
+ 
++/// Restore full-surface pointer input on `surface` by setting a NULL input region.
++pub(crate) fn clear_input_region(surface: *mut c_void) -> bool {
++    let Some(client) = client() else {
++        return false;
++    };
++    let _commits = crate::compositor::guard();
++    // SAFETY: live surface; NULL region resets input region to the entire surface.
++    unsafe {
++        (client.wl_proxy_marshal_flags)(
++            surface,
++            WL_SURFACE_SET_INPUT_REGION,
++            std::ptr::null(),
++            (client.wl_proxy_get_version)(surface),
++            0,
++            std::ptr::null_mut::<c_void>(),
++        );
++    }
++    commit(surface);
++    true
++}
++
+ /// Put the pointer at `(x, y)` on `surface`, surface-local, by locking it
+ /// with that position as the hint and unlocking it at once.
+ ///
+diff --git a/crates/sdl3/src/x11_mask.rs b/crates/sdl3/src/x11_mask.rs
+index 4d1b3601..2dd2624e 100644
+--- a/crates/sdl3/src/x11_mask.rs
++++ b/crates/sdl3/src/x11_mask.rs
+@@ -325,6 +325,22 @@ pub fn set_input_region(window: Window, rects: &[Rect]) -> bool {
+     }
+ }
+ 
++/// Restore full-window pointer input on X11.
++pub fn clear_input_region(window: Window) -> bool {
++    let Some((width, height)) = video::window_size(window) else {
++        return false;
++    };
++    set_input_region(
++        window,
++        &[Rect {
++            x: 0,
++            y: 0,
++            w: width.max(1),
++            h: height.max(1),
++        }],
++    )
++}
++
+ /// Destroy a child mask while its SDL parent and X11 display are still alive.
+ pub fn forget(window: Window) {
+     let entry = MASKS

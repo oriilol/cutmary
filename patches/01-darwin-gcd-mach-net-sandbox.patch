@@ -112,6 +112,146 @@ index 9c7386bf..863198bf 100644
          "OSAtomicCompareAndSwap32" => OSAtomicCompareAndSwap32,
          "OSAtomicCompareAndSwap32Barrier" => OSAtomicCompareAndSwap32Barrier,
          "OSAtomicCompareAndSwap64" => OSAtomicCompareAndSwap64,
+diff --git a/crates/darwin/src/audit.rs b/crates/darwin/src/audit.rs
+index f93ad552..a64408cc 100644
+--- a/crates/darwin/src/audit.rs
++++ b/crates/darwin/src/audit.rs
+@@ -7,9 +7,24 @@
+ //! derived from what this process can actually reach.
+ 
+ use std::ffi::c_int;
++use std::sync::OnceLock;
+ 
+ const AU_IPV4: u32 = 4;
+ 
++/// Darwin's `audit_token_t`, from `<mach/message.h>`.
++///
++/// Eight 32-bit words describing a process's audit identity:
++/// `[auid, euid, egid, ruid, rgid, pid, asid, pidversion]`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct AuditToken {
++    pub val: [u32; 8],
++}
++
++const _: () = {
++    assert!(size_of::<AuditToken>() == 32);
++};
++
+ const AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS: u64 = 0x0010;
+ const AU_SESSION_FLAG_HAS_TTY: u64 = 0x0020;
+ const AU_SESSION_FLAG_IS_REMOTE: u64 = 0x1000;
+@@ -153,12 +168,85 @@ pub extern "C" fn audit_submit(_event: i16, _auid: u32, _status: i8, _error: c_i
+     0
+ }
+ 
++fn cached_audit_ids() -> (u32, i32) {
++    static IDS: OnceLock<(u32, i32)> = OnceLock::new();
++    *IDS.get_or_init(|| {
++        let audit = starnix::process::audit();
++        // SAFETY: `getuid` and `getsid(0)` have no pointer arguments and cannot fault.
++        let auid = audit.login_uid.unwrap_or_else(|| unsafe { libc::getuid() });
++        let asid = audit
++            .session
++            .map(|id| id as i32)
++            .unwrap_or_else(|| unsafe { libc::getsid(0) });
++        (auid, asid)
++    })
++}
++
++/// The calling process's audit token, placed in Mach message audit trailers.
++pub(crate) fn current_token() -> AuditToken {
++    let (auid, asid) = cached_audit_ids();
++    let creds = crate::credentials::current();
++    let pid = crate::process::getpid();
++    AuditToken {
++        val: [
++            auid,
++            creds.euid,
++            creds.egid,
++            creds.ruid,
++            creds.rgid,
++            pid as u32,
++            asid as u32,
++            1,
++        ],
++    }
++}
++
++pub extern "C" fn audit_token_to_auid(token: AuditToken) -> u32 {
++    token.val[0]
++}
++
++pub extern "C" fn audit_token_to_euid(token: AuditToken) -> u32 {
++    token.val[1]
++}
++
++pub extern "C" fn audit_token_to_egid(token: AuditToken) -> u32 {
++    token.val[2]
++}
++
++pub extern "C" fn audit_token_to_ruid(token: AuditToken) -> u32 {
++    token.val[3]
++}
++
++pub extern "C" fn audit_token_to_rgid(token: AuditToken) -> u32 {
++    token.val[4]
++}
++
++pub extern "C" fn audit_token_to_pid(token: AuditToken) -> libc::pid_t {
++    token.val[5] as libc::pid_t
++}
++
++pub extern "C" fn audit_token_to_asid(token: AuditToken) -> i32 {
++    token.val[6] as i32
++}
++
++pub extern "C" fn audit_token_to_pidversion(token: AuditToken) -> c_int {
++    token.val[7] as c_int
++}
++
+ exports::exports! {
+     functions {
+         "getaudit_addr" => getaudit_addr,
+         "getauid" => getauid,
+         "setaudit_addr" => setaudit_addr,
+         "audit_submit" => audit_submit,
++        "audit_token_to_auid" => audit_token_to_auid,
++        "audit_token_to_euid" => audit_token_to_euid,
++        "audit_token_to_egid" => audit_token_to_egid,
++        "audit_token_to_ruid" => audit_token_to_ruid,
++        "audit_token_to_rgid" => audit_token_to_rgid,
++        "audit_token_to_pid" => audit_token_to_pid,
++        "audit_token_to_asid" => audit_token_to_asid,
++        "audit_token_to_pidversion" => audit_token_to_pidversion,
+     }
+ }
+ 
+@@ -190,4 +278,24 @@ mod tests {
+         assert_eq!(crate::errno::get(), libc::EOVERFLOW);
+         assert_eq!(info.auid, 0, "nothing was written");
+     }
++
++    #[test]
++    fn audit_token_accessors_extract_each_word_and_current_token_matches_self() {
++        let synthetic = AuditToken {
++            val: [100, 101, 102, 103, 104, 12345, 106, 7],
++        };
++        assert_eq!(audit_token_to_auid(synthetic), 100);
++        assert_eq!(audit_token_to_euid(synthetic), 101);
++        assert_eq!(audit_token_to_egid(synthetic), 102);
++        assert_eq!(audit_token_to_ruid(synthetic), 103);
++        assert_eq!(audit_token_to_rgid(synthetic), 104);
++        assert_eq!(audit_token_to_pid(synthetic), 12345);
++        assert_eq!(audit_token_to_asid(synthetic), 106);
++        assert_eq!(audit_token_to_pidversion(synthetic), 7);
++
++        let own = current_token();
++        assert_eq!(audit_token_to_pid(own), crate::process::getpid());
++        assert_eq!(audit_token_to_euid(own), crate::credentials::current().euid);
++        assert_eq!(audit_token_to_egid(own), crate::credentials::current().egid);
++    }
+ }
 diff --git a/crates/darwin/src/bsd/posix.rs b/crates/darwin/src/bsd/posix.rs
 index e23f11d4..b866e974 100644
 --- a/crates/darwin/src/bsd/posix.rs
@@ -559,10 +699,18 @@ index 34fbd146..55735b72 100644
          // SAFETY: the test passes a live `(AtomicU32, AtomicU32)`: started, released.
          let (started, released) = unsafe { &*(context as *const (AtomicU32, AtomicU32)) };
 diff --git a/crates/darwin/src/dispatch/source.rs b/crates/darwin/src/dispatch/source.rs
-index 08e77ef0..5bcf0e8a 100644
+index 08e77ef0..11ed8e09 100644
 --- a/crates/darwin/src/dispatch/source.rs
 +++ b/crates/darwin/src/dispatch/source.rs
-@@ -42,9 +42,11 @@ enum Type {
+@@ -20,6 +20,7 @@ use crate::kqueue::Kevent;
+ const EVFILT_READ: i16 = -1;
+ const EVFILT_WRITE: i16 = -2;
+ const EVFILT_SIGNAL: i16 = -6;
++const EVFILT_MACHPORT: i16 = -8;
+ const EVFILT_USER: i16 = -10;
+ 
+ const EV_ADD: u16 = 0x0001;
+@@ -42,9 +43,11 @@ enum Type {
      Signal,
      Vnode,
      Timer,
@@ -575,7 +723,7 @@ index 08e77ef0..5bcf0e8a 100644
      Type::DataAdd,
      Type::DataOr,
      Type::DataReplace,
-@@ -53,10 +55,12 @@ const TYPES: [Type; 8] = [
+@@ -53,10 +56,12 @@ const TYPES: [Type; 8] = [
      Type::Signal,
      Type::Vnode,
      Type::Timer,
@@ -589,7 +737,7 @@ index 08e77ef0..5bcf0e8a 100644
  
  fn type_object(t: Type) -> u64 {
      &TYPE_OBJECTS[t as usize] as *const u64 as u64
-@@ -90,6 +94,12 @@ pub fn type_vnode() -> u64 {
+@@ -90,6 +95,12 @@ pub fn type_vnode() -> u64 {
  pub fn type_timer() -> u64 {
      type_object(Type::Timer)
  }
@@ -602,7 +750,7 @@ index 08e77ef0..5bcf0e8a 100644
  
  enum Handler {
      /// A copy this source owns.
-@@ -204,9 +214,9 @@ impl Source {
+@@ -204,9 +215,9 @@ impl Source {
          let mut state = self.lock();
          state.pending = match self.kind {
              Type::DataAdd | Type::Signal | Type::Timer => state.pending.wrapping_add(value),
@@ -614,6 +762,101 @@ index 08e77ef0..5bcf0e8a 100644
          };
          self.schedule(&mut state);
      }
+@@ -280,7 +291,7 @@ unsafe extern "C" fn deliver(context: *mut c_void) {
+         } else {
+             // Level-triggered readiness was disabled when it fired, so the
+             // handler had the chance to consume it first.
+-            if matches!(s.kind, Type::Read | Type::Write)
++            if matches!(s.kind, Type::Read | Type::Write | Type::MachRecv)
+                 && let Some(id) = state.id
+             {
+                 monitor().change(s, id, EV_ENABLE);
+@@ -355,6 +366,7 @@ impl Monitor {
+             Type::Read => Some(EVFILT_READ),
+             Type::Write => Some(EVFILT_WRITE),
+             Type::Signal => Some(EVFILT_SIGNAL),
++            Type::MachRecv => Some(EVFILT_MACHPORT),
+             _ => None,
+         }
+     }
+@@ -855,4 +867,77 @@ mod tests {
+         // SAFETY: the type is checked before anything is read.
+         assert_eq!(unsafe { create(0x1234, 0, 0, 0) }, 0);
+     }
++
++    static MACH_RECEIVED: AtomicU32 = AtomicU32::new(0);
++
++    unsafe extern "C" fn on_mach_recv(context: *mut c_void) {
++        let port = context as usize as u32;
++        let mut buf = [0u8; 64];
++        // SAFETY: local buffer for receiving a 24-byte header + 8-byte trailer.
++        let rc = unsafe {
++            crate::mach::msg::mach_msg(
++                buf.as_mut_ptr().cast(),
++                0x2 | 0x100, // MACH_RCV_MSG | MACH_RCV_TIMEOUT
++                0,
++                buf.len() as u32,
++                port,
++                0,
++                0,
++            )
++        };
++        if rc == 0 {
++            MACH_RECEIVED.fetch_add(1, Ordering::AcqRel);
++        }
++    }
++
++    #[test]
++    fn a_mach_recv_source_fires_and_rearms_for_each_message() {
++        let mut port = 0u32;
++        // SAFETY: live local out-parameter.
++        assert_eq!(
++            unsafe {
++                crate::mach::space::mach_port_allocate(
++                    crate::mach::space::TASK_SELF,
++                    crate::mach::space::RIGHT_RECEIVE,
++                    &mut port,
++                )
++            },
++            0
++        );
++        let queue = queue::create_serial("mach recv source test");
++        MACH_RECEIVED.store(0, Ordering::Release);
++        // SAFETY: entry points called as a guest would.
++        unsafe {
++            let s = create(type_mach_recv(), port as u64, 0, queue);
++            object::set_context(s, port as usize as *mut c_void);
++            set_event_handler_f(s, on_mach_recv as *const () as u64);
++            resume(s);
++
++            for id in [1i32, 2i32] {
++                let mut header = [0u32; 6];
++                header[0] = crate::mach::msg::MAKE_SEND;
++                header[1] = 24;
++                header[2] = port;
++                header[5] = id as u32;
++                assert_eq!(
++                    crate::mach::msg::mach_msg(
++                        header.as_mut_ptr().cast(),
++                        0x1, // MACH_SEND_MSG
++                        24,
++                        0,
++                        0,
++                        0,
++                        0,
++                    ),
++                    0
++                );
++                wait_for(|| MACH_RECEIVED.load(Ordering::Acquire) >= id as u32);
++            }
++
++            cancel(s);
++            object::release(s);
++            object::release(queue);
++        }
++        crate::mach::space::destroy(port);
++    }
+ }
 diff --git a/crates/darwin/src/dispatch/sync.rs b/crates/darwin/src/dispatch/sync.rs
 index a117644e..07339932 100644
 --- a/crates/darwin/src/dispatch/sync.rs
@@ -885,8 +1128,66 @@ index d641e342..62d7657a 100644
      /// Crashpad's `ChildPortHandshake` registers its port set this way and
      /// aborts on any failure.
      #[test]
+diff --git a/crates/darwin/src/lib.rs b/crates/darwin/src/lib.rs
+index 451d118a..c8ce039b 100644
+--- a/crates/darwin/src/lib.rs
++++ b/crates/darwin/src/lib.rs
+@@ -507,6 +507,9 @@ pub const LIBRARY_NAMES: &[&str] = &[
+     // OpenPAM, which `crate::pam` is on hosts without a Darwin one.
+     "/usr/lib/libpam.2.dylib",
+     "/usr/lib/libpam.dylib",
++    // OpenBSM audit helpers (`audit_token_to_pid` and friends), exported by `crate::audit`.
++    "/usr/lib/libbsm.0.dylib",
++    "/usr/lib/libbsm.dylib",
+     "/usr/lib/system/libcompiler_rt.dylib",
+     "/usr/lib/system/libmacho.dylib",
+     "/usr/lib/system/libsystem_blocks.dylib",
+diff --git a/crates/darwin/src/mach/entry.rs b/crates/darwin/src/mach/entry.rs
+index 77b0c4e4..4ac74231 100644
+--- a/crates/darwin/src/mach/entry.rs
++++ b/crates/darwin/src/mach/entry.rs
+@@ -64,6 +64,10 @@ impl Object {
+         Ok(Arc::new(Object { fd }))
+     }
+ 
++    pub(crate) fn from_fd(fd: OwnedFd) -> Arc<Object> {
++        Arc::new(Object { fd })
++    }
++
+     pub fn fd(&self) -> libc::c_int {
+         self.fd.as_raw_fd()
+     }
+@@ -119,6 +123,28 @@ pub struct Entry {
+     is_copy: bool,
+ }
+ 
++impl Entry {
++    pub(crate) fn from_fd(
++        fd: OwnedFd,
++        offset: u64,
++        size: u64,
++        protection: i32,
++        is_copy: bool,
++    ) -> Self {
++        Self {
++            object: Object::from_fd(fd),
++            offset,
++            size,
++            protection,
++            is_copy,
++        }
++    }
++
++    pub(crate) fn is_copy(&self) -> bool {
++        self.is_copy
++    }
++}
++
+ /// The entry `name` is a send right to. `Err` is what `mach_vm_map` answers
+ /// for a name that is not one.
+ pub fn lookup(name: Name) -> Result<Arc<Entry>, i32> {
 diff --git a/crates/darwin/src/mach/mod.rs b/crates/darwin/src/mach/mod.rs
-index 38dc8bc9..a111771c 100644
+index 38dc8bc9..eb9f5992 100644
 --- a/crates/darwin/src/mach/mod.rs
 +++ b/crates/darwin/src/mach/mod.rs
 @@ -149,6 +149,8 @@ exports::exports! {
@@ -898,7 +1199,7 @@ index 38dc8bc9..a111771c 100644
          "task_suspend" => tasks::task_suspend,
          "task_resume" => tasks::task_resume,
          "task_set_special_port" => task::task_set_special_port,
-@@ -166,34 +168,41 @@ exports::exports! {
+@@ -166,36 +168,49 @@ exports::exports! {
              | "host_swap_exception_ports"
              | "thread_swap_exception_ports" => task::task_swap_exception_ports,
  
@@ -925,6 +1226,8 @@ index 38dc8bc9..a111771c 100644
 +        "mach_port_peek" => space::mach_port_peek,
          "mach_port_set_attributes" => space::mach_port_set_attributes,
          "mach_port_request_notification" => space::mach_port_request_notification,
++        "fileport_makeport" => space::fileport_makeport,
++        "fileport_makefd" => space::fileport_makefd,
  
          "vm_region_64" => vm::vm_region_64,
          "vm_region_recurse_64" | "mach_vm_region_recurse" => vm::vm_region_recurse_64,
@@ -949,8 +1252,14 @@ index 38dc8bc9..a111771c 100644
 +        "mach_msg_receive" => msg::mach_msg_receive,
          "mach_msg_overwrite" => msg::mach_msg_overwrite,
          "mach_msg_destroy" => msg::mach_msg_destroy,
++        "voucher_mach_msg_set" => msg::voucher_mach_msg_set,
++        "voucher_mach_msg_clear" => msg::voucher_mach_msg_clear,
++        "voucher_mach_msg_adopt" => msg::voucher_mach_msg_adopt,
++        "voucher_mach_msg_revert" => msg::voucher_mach_msg_revert,
          "mig_get_reply_port" => msg::mig_get_reply_port,
-@@ -253,6 +262,10 @@ fn vm_page_shift() -> u64 {
+         "mig_put_reply_port" => msg::mig_put_reply_port,
+         "mig_dealloc_reply_port" => msg::mig_dealloc_reply_port,
+@@ -253,6 +268,10 @@ fn vm_page_shift() -> u64 {
      &raw const info::VM_PAGE_SHIFT as usize as u64
  }
  
@@ -962,19 +1271,615 @@ index 38dc8bc9..a111771c 100644
  mod tests {
      use super::*;
 diff --git a/crates/darwin/src/mach/msg.rs b/crates/darwin/src/mach/msg.rs
-index 353bd7cd..86f76aea 100644
+index 353bd7cd..13e6296f 100644
 --- a/crates/darwin/src/mach/msg.rs
 +++ b/crates/darwin/src/mach/msg.rs
-@@ -349,7 +349,7 @@ pub fn deliver_no_senders(destination: wire::Address, count: u32) {
+@@ -1,9 +1,11 @@
+ use std::ffi::c_void;
+ use std::os::fd::FromRawFd;
++use std::sync::Arc;
+ 
+ use super::kern::*;
+ use super::space::{self, MACH_PORT_DEAD, MACH_PORT_NULL, Name};
+ use super::wire::{self, Datagram, MAX_RIGHTS, Receiver};
++use crate::audit::AuditToken;
+ 
+ /// `MACH_MSG_TYPE_*`, the dispositions a header field or descriptor can carry.
+ pub const MOVE_RECEIVE: u32 = 16;
+@@ -25,42 +27,72 @@ const RCV_LARGE: i32 = 0x0000_0004;
+ const SEND_TIMEOUT: i32 = 0x0000_0010;
+ const RCV_TIMEOUT: i32 = 0x0000_0100;
+ 
+-/// `MACH_MSG_PORT_DESCRIPTOR`; every other descriptor type is refused.
++/// `MACH_MSG_PORT_DESCRIPTOR` and `MACH_MSG_OOL_DESCRIPTOR`; other descriptor
++/// types are refused.
+ ///
+ /// The type byte is at offset 11 of *every* 64-bit descriptor, whatever its
+ /// kind and whatever its length - the headers lay the bitfields out that way on
+ /// purpose, so a reader can tell what it is looking at before it knows how far
+-/// to step. That is what makes refusing an unknown descriptor possible without
+-/// first knowing its size.
++/// to step.
+ const DESCRIPTOR_TYPE_AT: usize = 11;
+-/// The disposition byte, one before it.
++/// The disposition byte of a port descriptor, one before the type byte.
+ const DESCRIPTOR_DISPOSITION_AT: usize = 10;
+ const DESCRIPTOR_PORT: u8 = 0;
++const DESCRIPTOR_OOL: u8 = 1;
+ 
+-/// `mach_msg_header_t`, `mach_msg_body_t` and `mach_msg_port_descriptor_t`, in
+-/// bytes. All three are the same size on x86-64 and arm64.
++/// `mach_msg_header_t`, `mach_msg_body_t`, `mach_msg_port_descriptor_t` (12B),
++/// and 64-bit `mach_msg_ool_descriptor_t` (16B).
+ const HEADER: usize = 24;
+ const BODY: usize = 4;
+ const DESCRIPTOR: usize = 12;
++const DESCRIPTOR_OOL_SIZE: usize = 16;
+ 
+-/// `mach_msg_trailer_t`: the eight bytes the kernel appends to a received
+-/// message. `msgh_size` does not include it, but `rcv_size` has to - which is
+-/// the arithmetic a receiver gets wrong and then blames on the sender.
++/// `mach_msg_trailer_t`: the eight-byte base trailer the kernel appends to a
++/// received message, extended when `MACH_RCV_TRAILER_ELEMENTS(...)` asks for
++/// sequence numbers, security tokens, or audit tokens. `msgh_size` does not
++/// include it, but `rcv_size` has to.
+ const TRAILER: usize = 8;
++const TRAILER_SEQNO: usize = 12;
++const TRAILER_SENDER: usize = 20;
++const TRAILER_AUDIT: usize = 52;
++const TRAILER_CTX: usize = 60;
++const TRAILER_AV: usize = 68;
++const TRAILER_LABELS: usize = 76;
+ /// `MACH_MSG_TRAILER_FORMAT_0`.
+ const TRAILER_FORMAT_0: u32 = 0;
+ 
++/// Extract `MACH_RCV_TRAILER_ELEMENTS` from `mach_msg`'s `option` word.
++fn trailer_elements(option: i32) -> u32 {
++    ((option as u32) >> 24) & 0x0f
++}
++
++/// Byte size of the format-0 trailer carrying `elements`.
++fn trailer_size(elements: u32) -> usize {
++    match elements {
++        0 => TRAILER,
++        1 => TRAILER_SEQNO,
++        2 => TRAILER_SENDER,
++        3 => TRAILER_AUDIT,
++        4 => TRAILER_CTX,
++        5 => TRAILER_AV,
++        _ => TRAILER_LABELS,
++    }
++}
++
+ /// The envelope that crosses the socket, in front of the message's own bytes.
+ mod envelope {
+     pub const MAGIC: u32 = 0x3372_4d43;
+-    pub const VERSION: u32 = 1;
++    pub const VERSION: u32 = 2;
++    pub const AUDIT_AT: usize = 24;
++    pub const AUDIT_LEN: usize = 32;
++    pub const REPLY_AT: usize = AUDIT_AT + AUDIT_LEN;
+     /// Fixed part: magic, version, bits, id, descriptor count, payload length,
+-    /// then the reply reference.
+-    pub const FIXED: usize = 24 + super::REFERENCE;
++    /// sender audit token (32 bytes), then the reply reference.
++    pub const FIXED: usize = REPLY_AT + super::REFERENCE;
+ }
+ 
+-/// A port reference as it crosses: 16 bytes, never a name.
+-const REFERENCE: usize = 16;
++/// A port or memory-entry reference as it crosses: 24 bytes, never a name.
++const REFERENCE: usize = 24;
+ 
+ /// What a [`Reference`] refers to.
+ mod refkind {
+@@ -71,6 +103,22 @@ mod refkind {
+     pub const RECEIVE: u8 = 2;
+     /// A right whose port is gone.
+     pub const DEAD: u8 = 3;
++    /// A named memory entry (`mach_make_memory_entry_64`), whose backing fd is
++    /// at `fd_index`, with `size` in `address` and `offset` in `aux`.
++    pub const MEMORY: u8 = 4;
++    /// Out-of-line memory (`MACH_MSG_OOL_DESCRIPTOR`), backed by an `SCM_RIGHTS`
++    /// memfd at `fd_index`, with byte length in `address` and copy mode in
++    /// `disposition`.
++    pub const OOL: u8 = 5;
++    /// A fileport (`fileport_makeport`), carrying a duplicated fd at `fd_index`.
++    pub const FILEPORT: u8 = 6;
++    /// A task send right (`TASK_SELF` or `Right::Task`), with guest pid in
++    /// `address` and server image id in `aux`.
++    pub const TASK: u8 = 7;
++    /// A fixed special port name (`HOST_SELF`, `BOOTSTRAP`, clocks, psets) in `address`.
++    pub const SPECIAL: u8 = 8;
++    /// A thread send right (`Right::Thread`), with guest pid in `address` and tid in `aux`.
++    pub const THREAD: u8 = 9;
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -80,15 +128,17 @@ struct Reference {
+     /// that has arrived has already been transferred.
+     disposition: u8,
+     /// The descriptor that travelled with this right: a receive right's port,
+-    /// or a send right's claim on the port. `-1` for none.
++    /// a send right's claim on the port, or a memory entry's backing fd.
++    /// `-1` for none.
+     fd_index: i16,
+-    /// For a receive right, what follows its port in the descriptors: whether its
+-    /// listener does, how many claims on it do, and whether those are all of
+-    /// them.
++    /// For a receive right, whether its listener follows, how many claims do,
++    /// and whether those are all of them. For a memory entry, `listener` holds
++    /// `is_copy` and `claims` holds the `VM_PROT_*` mask.
+     listener: bool,
+     claims: u16,
+     complete: bool,
+     address: u64,
++    aux: u64,
+ }
+ 
+ impl Reference {
+@@ -100,6 +150,7 @@ impl Reference {
+         claims: 0,
+         complete: false,
+         address: 0,
++        aux: 0,
+     };
+ 
+     fn encode(&self, out: &mut Vec<u8>) {
+@@ -111,6 +162,7 @@ impl Reference {
+             | u32::from(self.complete) << 17;
+         out.extend_from_slice(&extra.to_le_bytes());
+         out.extend_from_slice(&self.address.to_le_bytes());
++        out.extend_from_slice(&self.aux.to_le_bytes());
+     }
+ 
+     fn decode(bytes: &[u8]) -> Option<Reference> {
+@@ -124,6 +176,7 @@ impl Reference {
+             claims: (extra & 0xffff) as u16,
+             complete: extra & 1 << 17 != 0,
+             address: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
++            aux: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+         })
+     }
+ 
+@@ -166,6 +219,48 @@ impl Reference {
+                 // sends to it is told the port is gone.
+                 None => MACH_PORT_DEAD,
+             },
++            refkind::MEMORY => match usize::try_from(self.fd_index)
++                .ok()
++                .and_then(|index| message.take_fd(index))
++            {
++                Some(fd) => {
++                    // SAFETY: a shared-memory descriptor that arrived over
++                    // `SCM_RIGHTS`, now owned by this process.
++                    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
++                    let entry = super::entry::Entry::from_fd(
++                        owned,
++                        self.aux,
++                        self.address,
++                        self.claims as i32,
++                        self.listener,
++                    );
++                    space::insert(space::Right::Memory {
++                        entry: Arc::new(entry),
++                        refs: 1,
++                    })
++                }
++                None => MACH_PORT_DEAD,
++            },
++            refkind::FILEPORT => match usize::try_from(self.fd_index)
++                .ok()
++                .and_then(|index| message.take_fd(index))
++            {
++                Some(fd) => {
++                    // SAFETY: a file descriptor that arrived over `SCM_RIGHTS`,
++                    // now owned by this process.
++                    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
++                    space::insert(space::Right::FilePort {
++                        fd: Arc::new(owned),
++                        refs: 1,
++                    })
++                }
++                None => MACH_PORT_DEAD,
++            },
++            refkind::TASK => space::insert_task(self.address as u32 as i32, self.aux),
++            refkind::SPECIAL => self.address as Name,
++            refkind::THREAD => {
++                space::insert_thread(self.address as u32 as i32, self.aux as u32 as i32)
++            }
+             refkind::DEAD => MACH_PORT_DEAD,
+             _ => MACH_PORT_NULL,
+         }
+@@ -184,13 +279,34 @@ enum Pending {
+     /// A receive right already out of the space, with the descriptors to send:
+     /// the port, and its listener or `-1`.
+     Receive { moved: wire::Moved, address: u64 },
++    /// A named memory entry kept alive while its fd crosses `SCM_RIGHTS`.
++    Memory {
++        entry: Arc<super::entry::Entry>,
++        moved: Option<Name>,
++    },
++    /// A fileport descriptor kept alive while its fd crosses `SCM_RIGHTS`.
++    FilePort {
++        fd: Arc<std::os::fd::OwnedFd>,
++        moved: Option<Name>,
++    },
++    /// Out-of-line bytes copied into a memfd to cross `SCM_RIGHTS`.
++    Ool {
++        fd: std::os::fd::OwnedFd,
++        sender_addr: u64,
++        sender_size: u64,
++        deallocate: bool,
++    },
+ }
+ 
+ impl Pending {
+     /// The send failed: put back whatever was taken.
+     fn restore(self) {
+         match self {
+-            Pending::Copied | Pending::Moved(_) => {}
++            Pending::Copied
++            | Pending::Moved(_)
++            | Pending::Memory { .. }
++            | Pending::FilePort { .. }
++            | Pending::Ool { .. } => {}
+             Pending::Receive { moved, address } => {
+                 // SAFETY: the descriptors taken out of the space above, never
+                 // handed to anything else.
+@@ -214,6 +330,22 @@ impl Pending {
+             Pending::Moved(name) => {
+                 super::space::mach_port_deallocate(space::TASK_SELF, name);
+             }
++            Pending::Memory { moved, .. } | Pending::FilePort { moved, .. } => {
++                if let Some(name) = moved {
++                    super::space::mach_port_deallocate(space::TASK_SELF, name);
++                }
++            }
++            Pending::Ool {
++                sender_addr,
++                sender_size,
++                deallocate,
++                ..
++            } => {
++                if deallocate && sender_addr != 0 && sender_size != 0 {
++                    // SAFETY: the sender requested `deallocate = TRUE` on the OOL range.
++                    unsafe { super::vm::vm_deallocate(space::TASK_SELF, sender_addr, sender_size) };
++                }
++            }
+             Pending::Receive { moved, .. } => {
+                 // The kernel holds the in-flight reference until the receiver
+                 // takes it, so this end is done with the descriptors.
+@@ -260,11 +392,92 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>),
+                     claims: 0,
+                     complete: moved.complete,
+                     address,
++                    aux: 0,
+                 },
+                 Some(Pending::Receive { moved, address }),
+             ))
+         }
+         MAKE_SEND | COPY_SEND | MOVE_SEND => {
++            if let Ok(entry) = super::entry::lookup(name) {
++                let reference = Reference {
++                    kind: refkind::MEMORY,
++                    disposition: MOVE_SEND as u8,
++                    fd_index: -1,
++                    listener: entry.is_copy(),
++                    claims: (entry.protection & 0xffff) as u16,
++                    complete: false,
++                    address: entry.size,
++                    aux: entry.offset,
++                };
++                let held = Pending::Memory {
++                    entry,
++                    moved: (disposition == MOVE_SEND).then_some(name),
++                };
++                return Ok((reference, Some(held)));
++            }
++            if let Some(fd) = space::fileport_fd(name) {
++                let reference = Reference {
++                    kind: refkind::FILEPORT,
++                    disposition: MOVE_SEND as u8,
++                    fd_index: -1,
++                    listener: false,
++                    claims: 0,
++                    complete: false,
++                    address: 0,
++                    aux: 0,
++                };
++                let held = Pending::FilePort {
++                    fd,
++                    moved: (disposition == MOVE_SEND).then_some(name),
++                };
++                return Ok((reference, Some(held)));
++            }
++            if name == space::TASK_SELF {
++                let pid = crate::process::getpid();
++                let image = server::client::image();
++                return Ok((
++                    Reference {
++                        kind: refkind::TASK,
++                        disposition: MOVE_SEND as u8,
++                        fd_index: -1,
++                        listener: false,
++                        claims: 0,
++                        complete: false,
++                        address: pid as u32 as u64,
++                        aux: image,
++                    },
++                    Some(Pending::Copied),
++                ));
++            }
++            if let Some(special) = space::with_right(name, |right| match right {
++                space::Right::Task { pid, image, .. } => Some((refkind::TASK, *pid as u32 as u64, *image)),
++                space::Right::Thread { pid, tid, .. } => {
++                    Some((refkind::THREAD, *pid as u32 as u64, *tid as u32 as u64))
++                }
++                space::Right::Dead { .. } => Some((refkind::DEAD, 0, 0)),
++                space::Right::Special => Some((refkind::SPECIAL, name as u64, 0)),
++                _ => None,
++            })
++            .flatten()
++            {
++                let held = match disposition {
++                    MOVE_SEND => Pending::Moved(name),
++                    _ => Pending::Copied,
++                };
++                return Ok((
++                    Reference {
++                        kind: special.0,
++                        disposition: MOVE_SEND as u8,
++                        fd_index: -1,
++                        listener: false,
++                        claims: 0,
++                        complete: false,
++                        address: special.1,
++                        aux: special.2,
++                    },
++                    Some(held),
++                ));
++            }
+             let address = space::address_of(name).ok_or(MACH_SEND_INVALID_RIGHT)?;
+             let held = match disposition {
+                 MOVE_SEND => Pending::Moved(name),
+@@ -279,6 +492,7 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>),
+                     claims: 0,
+                     complete: false,
+                     address,
++                    aux: 0,
+                 },
+                 Some(held),
+             ))
+@@ -298,6 +512,7 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>),
+                     claims: 0,
+                     complete: false,
+                     address,
++                    aux: 0,
+                 },
+                 Some(held),
+             ))
+@@ -310,6 +525,7 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>),
+ fn encode(
+     bits: u32,
+     id: i32,
++    audit: AuditToken,
+     reply: &Reference,
+     descriptors: &[Reference],
+     payload: &[u8],
+@@ -322,6 +538,9 @@ fn encode(
+     wire_bytes.extend_from_slice(&id.to_le_bytes());
+     wire_bytes.extend_from_slice(&(descriptors.len() as u32).to_le_bytes());
+     wire_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
++    for w in audit.val {
++        wire_bytes.extend_from_slice(&w.to_le_bytes());
++    }
+     reply.encode(&mut wire_bytes);
+     for reference in descriptors {
+         reference.encode(&mut wire_bytes);
+@@ -344,12 +563,33 @@ pub fn deliver_no_senders(destination: wire::Address, count: u32) {
+     let bytes = encode(
+         MOVE_SEND_ONCE,
+         space::NOTIFY_NO_SENDERS,
++        AuditToken::default(),
+         &Reference::NONE,
+         &[],
          &payload,
      );
      // A destination that is gone has nothing left to tell.
 -    let _ = wire::send(destination, &bytes, &[]);
 +    let _ = wire::send_with_timeout(destination, &bytes, &[], Some(0));
++}
++
++/// Queue a `MACH_NOTIFY_DEAD_NAME` message on `destination` naming `dead_port`.
++///
++/// Mirrors `mach_dead_name_notification_t`: header (`id = 0o110`), `NDR_record_t`,
++/// and the `mach_port_name_t` that became a dead name in the receiver's space.
++pub fn deliver_dead_name(destination: wire::Address, dead_port: Name) {
++    const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
++    let mut payload = Vec::with_capacity(NDR.len() + 4);
++    payload.extend_from_slice(&NDR);
++    payload.extend_from_slice(&dead_port.to_le_bytes());
++    let bytes = encode(
++        MOVE_SEND_ONCE,
++        space::NOTIFY_DEAD_NAME,
++        AuditToken::default(),
++        &Reference::NONE,
++        &[],
++        &payload,
++    );
++    let _ = wire::send_with_timeout(destination, &bytes, &[], Some(0));
  }
  
  /// Put the descriptors a right travels with beside `fds`, and say where they are.
-@@ -412,7 +412,7 @@ fn word(bytes: &[u8], at: usize) -> u32 {
+@@ -389,10 +629,166 @@ fn attach(
+                 claims.push(claim);
+             }
+         }
++        refkind::MEMORY => {
++            if let Some(Pending::Memory { entry, .. }) = held
++                && fds.len() < wire::MAX_FDS
++            {
++                reference.fd_index = fds.len() as i16;
++                fds.push(entry.object.fd());
++            }
++        }
++        refkind::FILEPORT => {
++            if let Some(Pending::FilePort { fd, .. }) = held
++                && fds.len() < wire::MAX_FDS
++            {
++                reference.fd_index = fds.len() as i16;
++                fds.push(fd.as_raw_fd());
++            }
++        }
++        refkind::OOL => {
++            if let Some(Pending::Ool { fd, .. }) = held
++                && fds.len() < wire::MAX_FDS
++            {
++                reference.fd_index = fds.len() as i16;
++                fds.push(fd.as_raw_fd());
++            }
++        }
+         _ => {}
+     }
+ }
+ 
++/// Copy an out-of-line buffer into a fresh memfd so the receiver can map it.
++///
++/// # Safety
++///
++/// When `ool_size > 0`, `addr` must point to at least `ool_size` readable bytes.
++unsafe fn export_ool(
++    addr: u64,
++    ool_size: u32,
++    deallocate: bool,
++    copy: u8,
++) -> Result<(Reference, Option<Pending>), i32> {
++    if ool_size == 0 {
++        return Ok((
++            Reference {
++                kind: refkind::OOL,
++                disposition: copy,
++                fd_index: -1,
++                listener: false,
++                claims: 0,
++                complete: false,
++                address: 0,
++                aux: 0,
++            },
++            None,
++        ));
++    }
++    if addr == 0 {
++        return Err(MACH_SEND_INVALID_DATA);
++    }
++    let len = ool_size as usize;
++    let fd = starnix::memory::object(ool_size as u64).map_err(|_| MACH_SEND_NO_BUFFER)?;
++    // SAFETY: a fresh memfd of `ool_size` bytes; mapped temporarily to copy the caller's bytes.
++    let mapped = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            len,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            std::os::fd::AsRawFd::as_raw_fd(&fd),
++            0,
++        )
++    };
++    if mapped == libc::MAP_FAILED {
++        return Err(MACH_SEND_NO_BUFFER);
++    }
++    // SAFETY: caller's OOL region of `len` readable bytes into `len` writable bytes of `mapped`.
++    unsafe {
++        core::ptr::copy_nonoverlapping(addr as *const u8, mapped.cast::<u8>(), len);
++        libc::munmap(mapped, len);
++    }
++    Ok((
++        Reference {
++            kind: refkind::OOL,
++            disposition: copy,
++            fd_index: -1,
++            listener: false,
++            claims: 0,
++            complete: false,
++            address: ool_size as u64,
++            aux: 0,
++        },
++        Some(Pending::Ool {
++            fd,
++            sender_addr: addr,
++            sender_size: ool_size as u64,
++            deallocate,
++        }),
++    ))
++}
++
++enum AdoptedDescriptor {
++    Port {
++        name: Name,
++        disposition: u8,
++    },
++    Ool {
++        address: u64,
++        size: u32,
++        deallocate: bool,
++        copy: u8,
++    },
++}
++
++fn adopt_ool(reference: &Reference, message: &mut Datagram) -> AdoptedDescriptor {
++    let size = reference.address as u32;
++    if size == 0 {
++        return AdoptedDescriptor::Ool {
++            address: 0,
++            size: 0,
++            deallocate: false,
++            copy: reference.disposition,
++        };
++    }
++    let Some(fd) = usize::try_from(reference.fd_index)
++        .ok()
++        .and_then(|index| message.take_fd(index))
++    else {
++        return AdoptedDescriptor::Ool {
++            address: 0,
++            size: 0,
++            deallocate: false,
++            copy: reference.disposition,
++        };
++    };
++    // SAFETY: fd arrived over `SCM_RIGHTS` and is closed after `mmap` retains a kernel ref.
++    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
++    let mapped = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            size as usize,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE,
++            std::os::fd::AsRawFd::as_raw_fd(&owned),
++            0,
++        )
++    };
++    if mapped == libc::MAP_FAILED {
++        return AdoptedDescriptor::Ool {
++            address: 0,
++            size: 0,
++            deallocate: false,
++            copy: reference.disposition,
++        };
++    }
++    AdoptedDescriptor::Ool {
++        address: mapped as usize as u64,
++        size,
++        deallocate: true,
++        copy: reference.disposition,
++    }
++}
++
+ /// Read `len` bytes of the caller's message.
+ ///
+ /// # Safety
+@@ -412,7 +808,7 @@ fn word(bytes: &[u8], at: usize) -> u32 {
  /// # Safety
  ///
  /// `msg` addresses a `mach_msg_header_t` and `send_size` readable bytes.
@@ -983,16 +1888,247 @@ index 353bd7cd..86f76aea 100644
      let size = send_size as usize;
      if !(HEADER..=wire::MAX_MESSAGE).contains(&size) {
          return MACH_SEND_TOO_LARGE;
-@@ -489,7 +489,7 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
+@@ -464,41 +860,72 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
+         if count > MAX_RIGHTS {
+             return failure(pending, MACH_SEND_TOO_LARGE);
+         }
+-        payload_at = HEADER + BODY + count * DESCRIPTOR;
+-        if size < payload_at {
+-            return failure(pending, MACH_SEND_INVALID_DATA);
+-        }
+-        for i in 0..count {
+-            let at = HEADER + BODY + i * DESCRIPTOR;
+-            if bytes[at + DESCRIPTOR_TYPE_AT] != DESCRIPTOR_PORT {
+-                announce_out_of_line();
+-                return failure(pending, MACH_SEND_INVALID_TYPE);
++        let mut at = HEADER + BODY;
++        for _ in 0..count {
++            if at + DESCRIPTOR > size {
++                return failure(pending, MACH_SEND_INVALID_DATA);
+             }
+-            let name = word(&bytes, at);
+-            let disposition = bytes[at + DESCRIPTOR_DISPOSITION_AT] as u32;
+-            match export(name, disposition) {
+-                Ok((mut reference, held)) => {
+-                    attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+-                    pending.extend(held);
+-                    descriptors.push(reference);
++            match bytes[at + DESCRIPTOR_TYPE_AT] {
++                DESCRIPTOR_PORT => {
++                    let name = word(&bytes, at);
++                    let disposition = bytes[at + DESCRIPTOR_DISPOSITION_AT] as u32;
++                    match export(name, disposition) {
++                        Ok((mut reference, held)) => {
++                            attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
++                            pending.extend(held);
++                            descriptors.push(reference);
++                        }
++                        Err(code) => return failure(pending, code),
++                    }
++                    at += DESCRIPTOR;
++                }
++                DESCRIPTOR_OOL => {
++                    if at + DESCRIPTOR_OOL_SIZE > size {
++                        return failure(pending, MACH_SEND_INVALID_DATA);
++                    }
++                    let addr = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
++                    let deallocate = bytes[at + 8] != 0;
++                    let copy = bytes[at + 9];
++                    let ool_size = word(&bytes, at + 12);
++                    // SAFETY: caller's OOL descriptor points to readable guest memory.
++                    match unsafe { export_ool(addr, ool_size, deallocate, copy) } {
++                        Ok((mut reference, held)) => {
++                            attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
++                            pending.extend(held);
++                            descriptors.push(reference);
++                        }
++                        Err(code) => return failure(pending, code),
++                    }
++                    at += DESCRIPTOR_OOL_SIZE;
++                }
++                _ => {
++                    announce_out_of_line();
++                    return failure(pending, MACH_SEND_INVALID_TYPE);
+                 }
+-                Err(code) => return failure(pending, code),
+             }
+         }
++        payload_at = at;
+     }
  
-     let wire_bytes = encode(bits, id, &reply, &descriptors, &bytes[payload_at..]);
+-    let wire_bytes = encode(bits, id, &reply, &descriptors, &bytes[payload_at..]);
++    let wire_bytes = encode(
++        bits,
++        id,
++        crate::audit::current_token(),
++        &reply,
++        &descriptors,
++        &bytes[payload_at..],
++    );
  
 -    match wire::send(destination, &wire_bytes, &fds) {
++    let remote_disposition = bits & BITS_PORTS_MASK;
 +    match wire::send_with_timeout(destination, &wire_bytes, &fds, timeout_ms) {
          Ok(()) => {
              for held in pending {
                  held.commit();
-@@ -693,6 +693,25 @@ unsafe fn write_header(msg: *mut u8, bits: u32, size: u32, remote: Name, local:
+             }
+-            // A send-once right is spent by the message that used it, and the
+-            // destination's own right is released when it was moved.
+-            if let Ok((_, once)) = space::destination(remote_name)
+-                && once
+-            {
++            // A send-once right is spent by the message that used it, and a
++            // moved remote send right is consumed once the datagram is away.
++            let is_once = matches!(space::destination(remote_name), Ok((_, true)));
++            if is_once || remote_disposition == MOVE_SEND {
+                 super::space::mach_port_deallocate(space::TASK_SELF, remote_name);
+             }
+             MACH_MSG_SUCCESS
+@@ -575,8 +1002,12 @@ unsafe fn receive(
+     rcv_size: u32,
+     rcv_name: Name,
+     timeout_ms: i32,
+-    large: bool,
++    option: i32,
+ ) -> i32 {
++    let large = option & RCV_LARGE != 0;
++    let elements = trailer_elements(option);
++    let trailer_len = trailer_size(elements);
++
+     let (mut message, arrived_on) = match next_message(rcv_name, timeout_ms) {
+         Ok(taken) => taken,
+         Err(code) => return code,
+@@ -598,12 +1029,22 @@ unsafe fn receive(
+     }
+ 
+     let complex = count > 0 || sender_bits & BITS_COMPLEX != 0;
+-    let body = match complex {
+-        true => BODY + count * DESCRIPTOR,
+-        false => 0,
++    let body = if complex {
++        let mut desc_bytes = 0usize;
++        for i in 0..count {
++            let at = envelope::FIXED + i * REFERENCE;
++            desc_bytes += if bytes[at] == refkind::OOL {
++                DESCRIPTOR_OOL_SIZE
++            } else {
++                DESCRIPTOR
++            };
++        }
++        BODY + desc_bytes
++    } else {
++        0
+     };
+     let size = HEADER + body + payload_len;
+-    if size + TRAILER > rcv_size as usize {
++    if size + trailer_len > rcv_size as usize {
+         // Without `MACH_RCV_LARGE` the message is destroyed, which is what
+         // dropping `message` does - including any rights it carried. With it,
+         // the caller means to come back with a bigger buffer, so the message is
+@@ -621,16 +1062,28 @@ unsafe fn receive(
+         return MACH_RCV_TOO_LARGE;
+     }
+ 
++    let mut sender_audit = [0u32; 8];
++    for (i, slot) in sender_audit.iter_mut().enumerate() {
++        *slot = word(bytes, envelope::AUDIT_AT + i * 4);
++    }
++
+     // Every right in the message enters this task's space before any of it is
+     // written out, so a failure part-way cannot leave the caller holding names
+     // for rights it was never told about.
+-    let reply = Reference::decode(&bytes[24..]).unwrap_or(Reference::NONE);
++    let reply = Reference::decode(&bytes[envelope::REPLY_AT..]).unwrap_or(Reference::NONE);
+     let reply_name = reply.adopt(&mut message);
+-    let adopted: Vec<(Name, u8)> = (0..count)
++    let adopted: Vec<AdoptedDescriptor> = (0..count)
+         .map(|i| {
+             let at = envelope::FIXED + i * REFERENCE;
+             let reference = Reference::decode(&message.bytes[at..]).unwrap_or(Reference::NONE);
+-            (reference.adopt(&mut message), reference.disposition)
++            if reference.kind == refkind::OOL {
++                adopt_ool(&reference, &mut message)
++            } else {
++                AdoptedDescriptor::Port {
++                    name: reference.adopt(&mut message),
++                    disposition: reference.disposition,
++                }
++            }
+         })
+         .collect();
+ 
+@@ -640,19 +1093,38 @@ unsafe fn receive(
+         bits |= BITS_COMPLEX;
+     }
+ 
+-    // SAFETY: `size + TRAILER` bytes of the caller's buffer, checked above.
++    // SAFETY: `size + trailer_len` bytes of the caller's buffer, checked above.
+     unsafe {
+         write_header(msg, bits, size as u32, reply_name, arrived_on, id);
+         if complex {
+             write_word(msg, HEADER, count as u32);
+-            for (i, (name, disposition)) in adopted.iter().enumerate() {
+-                let at = HEADER + BODY + i * DESCRIPTOR;
+-                write_word(msg, at, *name);
+-                write_word(msg, at + 4, 0);
+-                msg.add(at + 8).write(0);
+-                msg.add(at + 9).write(0);
+-                msg.add(at + DESCRIPTOR_DISPOSITION_AT).write(*disposition);
+-                msg.add(at + DESCRIPTOR_TYPE_AT).write(DESCRIPTOR_PORT);
++            let mut at = HEADER + BODY;
++            for desc in &adopted {
++                match *desc {
++                    AdoptedDescriptor::Port { name, disposition } => {
++                        write_word(msg, at, name);
++                        write_word(msg, at + 4, 0);
++                        msg.add(at + 8).write(0);
++                        msg.add(at + 9).write(0);
++                        msg.add(at + DESCRIPTOR_DISPOSITION_AT).write(disposition);
++                        msg.add(at + DESCRIPTOR_TYPE_AT).write(DESCRIPTOR_PORT);
++                        at += DESCRIPTOR;
++                    }
++                    AdoptedDescriptor::Ool {
++                        address,
++                        size: ool_size,
++                        deallocate,
++                        copy,
++                    } => {
++                        msg.add(at).cast::<u64>().write_unaligned(address);
++                        msg.add(at + 8).write(u8::from(deallocate));
++                        msg.add(at + 9).write(copy);
++                        msg.add(at + 10).write(0);
++                        msg.add(at + DESCRIPTOR_TYPE_AT).write(DESCRIPTOR_OOL);
++                        write_word(msg, at + 12, ool_size);
++                        at += DESCRIPTOR_OOL_SIZE;
++                    }
++                }
+             }
+         }
+         let payload_at = envelope::FIXED + count * REFERENCE;
+@@ -662,8 +1134,20 @@ unsafe fn receive(
+             payload_len,
+         );
+         // The trailer, which `msgh_size` does not count and `rcv_size` must.
++        core::ptr::write_bytes(msg.add(size), 0, trailer_len);
+         write_word(msg, size, TRAILER_FORMAT_0);
+-        write_word(msg, size + 4, TRAILER as u32);
++        write_word(msg, size + 4, trailer_len as u32);
++        if elements >= 2 {
++            // `security_token_t msgh_sender`: `[euid, egid]`.
++            write_word(msg, size + 12, sender_audit[1]);
++            write_word(msg, size + 16, sender_audit[2]);
++        }
++        if elements >= 3 {
++            // `audit_token_t msgh_audit`: eight 32-bit words at offset +20.
++            for (i, w) in sender_audit.iter().enumerate() {
++                write_word(msg, size + 20 + i * 4, *w);
++            }
++        }
+     }
+     MACH_MSG_SUCCESS
+ }
+@@ -693,6 +1177,25 @@ unsafe fn write_header(msg: *mut u8, bits: u32, size: u32, remote: Name, local:
      }
  }
  
@@ -1018,7 +2154,7 @@ index 353bd7cd..86f76aea 100644
  /// `mach_msg_return_t mach_msg(mach_msg_header_t *msg, mach_msg_option_t option,
  /// mach_msg_size_t send_size, mach_msg_size_t rcv_size, mach_port_name_t
  /// rcv_name, mach_msg_timeout_t timeout, mach_port_name_t notify)`
-@@ -718,8 +737,12 @@ pub unsafe extern "C" fn mach_msg(
+@@ -718,8 +1221,12 @@ pub unsafe extern "C" fn mach_msg(
      }
      let msg = msg.cast::<u8>();
      if option & SEND_MSG != 0 {
@@ -1032,7 +2168,38 @@ index 353bd7cd..86f76aea 100644
          if sent != MACH_MSG_SUCCESS {
              return match option & SEND_TIMEOUT != 0 && sent == MACH_SEND_NO_BUFFER {
                  true => MACH_SEND_TIMED_OUT,
-@@ -765,10 +788,17 @@ pub unsafe extern "C" fn mach_msg_overwrite(
+@@ -733,11 +1240,29 @@ pub unsafe extern "C" fn mach_msg(
+             false => -1,
+         };
+         // SAFETY: the caller's buffer, of the size it passed.
+-        return unsafe { receive(msg, rcv_size, rcv_name, timeout_ms, option & RCV_LARGE != 0) };
++        return unsafe { receive(msg, rcv_size, rcv_name, timeout_ms, option) };
+     }
+     MACH_MSG_SUCCESS
+ }
+ 
++/// `boolean_t voucher_mach_msg_set(mach_msg_header_t *)`
++///
++/// Reports `FALSE` (0): no thread voucher is attached to the message.
++pub extern "C" fn voucher_mach_msg_set(_msg: *mut c_void) -> i32 {
++    0
++}
++
++/// `void voucher_mach_msg_clear(mach_msg_header_t *)`
++pub extern "C" fn voucher_mach_msg_clear(_msg: *mut c_void) {}
++
++/// `voucher_t voucher_mach_msg_adopt(mach_msg_header_t *)`
++pub extern "C" fn voucher_mach_msg_adopt(_msg: *mut c_void) -> *mut c_void {
++    std::ptr::null_mut()
++}
++
++/// `void voucher_mach_msg_revert(voucher_t)`
++pub extern "C" fn voucher_mach_msg_revert(_voucher: *mut c_void) {}
++
+ /// `mach_msg_return_t mach_msg_overwrite(...)` - `mach_msg` with a separate
+ /// buffer for the reply.
+ ///
+@@ -765,10 +1290,17 @@ pub unsafe extern "C" fn mach_msg_overwrite(
          return unsafe { mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify) };
      }
      if option & SEND_MSG != 0 {
@@ -1052,35 +2219,989 @@ index 353bd7cd..86f76aea 100644
          }
      }
      if option & RCV_MSG != 0 {
+@@ -783,7 +1315,7 @@ pub unsafe extern "C" fn mach_msg_overwrite(
+                 rcv_limit.min(rcv_size),
+                 rcv_name,
+                 timeout_ms,
+-                option & RCV_LARGE != 0,
++                option,
+             )
+         };
+     }
+@@ -823,24 +1355,41 @@ pub unsafe extern "C" fn mach_msg_destroy(msg: *mut c_void) {
+         return;
+     }
+     let count = word(&bytes, HEADER) as usize;
+-    for i in 0..count {
+-        let at = HEADER + BODY + i * DESCRIPTOR;
+-        if at + DESCRIPTOR > bytes.len() || bytes[at + DESCRIPTOR_TYPE_AT] != DESCRIPTOR_PORT {
++    let mut at = HEADER + BODY;
++    for _ in 0..count {
++        if at + DESCRIPTOR > bytes.len() {
+             return;
+         }
+-        let name = word(&bytes, at);
+-        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+-            continue;
+-        }
+-        match bytes[at + DESCRIPTOR_DISPOSITION_AT] as u32 {
+-            // A receive right that arrived is destroyed, not deallocated: it is
+-            // the port itself and nobody else in this task holds it.
+-            MOVE_RECEIVE => {
+-                space::destroy(name);
++        match bytes[at + DESCRIPTOR_TYPE_AT] {
++            DESCRIPTOR_PORT => {
++                let name = word(&bytes, at);
++                if name != MACH_PORT_NULL && name != MACH_PORT_DEAD {
++                    match bytes[at + DESCRIPTOR_DISPOSITION_AT] as u32 {
++                        // A receive right that arrived is destroyed, not deallocated: it is
++                        // the port itself and nobody else in this task holds it.
++                        MOVE_RECEIVE => {
++                            space::destroy(name);
++                        }
++                        _ => {
++                            super::space::mach_port_deallocate(space::TASK_SELF, name);
++                        }
++                    }
++                }
++                at += DESCRIPTOR;
+             }
+-            _ => {
+-                super::space::mach_port_deallocate(space::TASK_SELF, name);
++            DESCRIPTOR_OOL => {
++                if at + DESCRIPTOR_OOL_SIZE > bytes.len() {
++                    return;
++                }
++                let addr = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
++                let ool_size = word(&bytes, at + 12) as u64;
++                if addr != 0 && ool_size != 0 {
++                    // SAFETY: OOL mapping received from `mach_msg`.
++                    unsafe { super::vm::vm_deallocate(space::TASK_SELF, addr, ool_size) };
++                }
++                at += DESCRIPTOR_OOL_SIZE;
+             }
++            _ => return,
+         }
+     }
+ }
+@@ -1137,17 +1686,15 @@ mod tests {
+         space::destroy(arrived);
+     }
+ 
+-    /// Out-of-line memory cannot cross, and is refused by name rather than sent
+-    /// with the sender's pointer in it.
++    /// Unknown complex descriptor types are refused rather than silently misparsed.
+     #[test]
+-    fn a_message_carrying_out_of_line_memory_is_refused() {
++    fn a_message_carrying_an_unknown_descriptor_type_is_refused() {
+         let port = allocate_receive();
+         let mut descriptor = Vec::new();
+         descriptor.extend_from_slice(&1u32.to_le_bytes());
+         descriptor.extend_from_slice(&[0u8; 8]); // address
+-        // `deallocate`, `copy`, `pad1`, `type` - the type byte at offset 11, as
+-        // in a port descriptor.
+-        descriptor.extend_from_slice(&[0, 0, 0, 1]); // MACH_MSG_OOL_DESCRIPTOR
++        // `deallocate`, `copy`, `pad1`, `type` - the type byte at offset 11.
++        descriptor.extend_from_slice(&[0, 0, 0, 99]); // unknown descriptor type
+         descriptor.extend_from_slice(&8u32.to_le_bytes()); // size
+         let mut sent = message(BITS_COMPLEX, port, MACH_PORT_NULL, 1, &descriptor);
+         // SAFETY: a whole message of the size in its header.
+@@ -1166,6 +1713,60 @@ mod tests {
+         space::destroy(port);
+     }
+ 
++    #[test]
++    fn out_of_line_memory_descriptor_delivers_copied_bytes_to_receiver_mapping() {
++        let port = allocate_receive();
++        let payload: Vec<u8> = (0..5000u32).map(|i| (i * 31 % 251) as u8).collect();
++        let mut descriptor = Vec::new();
++        descriptor.extend_from_slice(&1u32.to_le_bytes()); // 1 descriptor
++        descriptor.extend_from_slice(&(payload.as_ptr() as usize as u64).to_le_bytes());
++        descriptor.extend_from_slice(&[0, 1, 0, DESCRIPTOR_OOL]); // dealloc=0, VIRTUAL_COPY, OOL
++        descriptor.extend_from_slice(&(payload.len() as u32).to_le_bytes());
++        descriptor.extend_from_slice(b"tail");
++        let mut sent = message(BITS_COMPLEX | MAKE_SEND, port, MACH_PORT_NULL, 99, &descriptor);
++        // SAFETY: valid message with readable OOL buffer.
++        assert_eq!(
++            unsafe {
++                mach_msg(
++                    sent.as_mut_ptr().cast(),
++                    SEND_MSG,
++                    sent.len() as u32,
++                    0,
++                    MACH_PORT_NULL,
++                    0,
++                    MACH_PORT_NULL,
++                )
++            },
++            MACH_MSG_SUCCESS
++        );
++
++        let arrived = take(port, 1000).expect("OOL message");
++        assert_eq!(word(&arrived, HEADER), 1);
++        let desc_at = HEADER + BODY;
++        let rx_addr = u64::from_le_bytes(arrived[desc_at..desc_at + 8].try_into().unwrap());
++        let rx_dealloc = arrived[desc_at + 8];
++        let rx_type = arrived[desc_at + DESCRIPTOR_TYPE_AT];
++        let rx_size = word(&arrived, desc_at + 12) as usize;
++        assert_ne!(rx_addr, 0);
++        assert_ne!(rx_addr, payload.as_ptr() as usize as u64);
++        assert_eq!(rx_dealloc, 1);
++        assert_eq!(rx_type, DESCRIPTOR_OOL);
++        assert_eq!(rx_size, payload.len());
++        // SAFETY: receiver's freshly mapped OOL region.
++        let received = unsafe { std::slice::from_raw_parts(rx_addr as *const u8, rx_size) };
++        assert_eq!(received, payload.as_slice());
++        assert_eq!(&arrived[desc_at + DESCRIPTOR_OOL_SIZE..desc_at + DESCRIPTOR_OOL_SIZE + 4], b"tail");
++
++        // SAFETY: release receiver OOL mapping as Mach callers do.
++        unsafe {
++            assert_eq!(
++                super::super::vm::vm_deallocate(space::TASK_SELF, rx_addr, rx_size as u64),
++                KERN_SUCCESS
++            );
++        }
++        space::destroy(port);
++    }
++
+     #[test]
+     fn a_send_to_a_name_that_is_not_a_right_fails_rather_than_going_nowhere() {
+         let mut sent = message(0, 0x7fff_0000, MACH_PORT_NULL, 1, &[]);
+@@ -1563,4 +2164,364 @@ mod tests {
+         space::destroy(port);
+         space::destroy(notify);
+     }
++
++    #[test]
++    fn receive_with_audit_trailer_reports_sender_pid_and_size() {
++        const RCV_TRAILER_AUDIT: i32 = 3 << 24;
++        let port = allocate_receive();
++        let mut sent = message(MAKE_SEND, port, MACH_PORT_NULL, 77, b"ping");
++        // SAFETY: valid Mach message buffer.
++        assert_eq!(
++            unsafe {
++                mach_msg(
++                    sent.as_mut_ptr().cast(),
++                    SEND_MSG,
++                    sent.len() as u32,
++                    0,
++                    MACH_PORT_NULL,
++                    0,
++                    MACH_PORT_NULL,
++                )
++            },
++            MACH_MSG_SUCCESS
++        );
++
++        let mut buf = vec![0u8; HEADER + 4 + TRAILER_AUDIT];
++        // SAFETY: buffer large enough for header + payload + 52-byte audit trailer.
++        assert_eq!(
++            unsafe {
++                mach_msg(
++                    buf.as_mut_ptr().cast(),
++                    RCV_MSG | RCV_TIMEOUT | RCV_TRAILER_AUDIT,
++                    0,
++                    buf.len() as u32,
++                    port,
++                    1000,
++                    MACH_PORT_NULL,
++                )
++            },
++            MACH_MSG_SUCCESS
++        );
++        let trailer_at = HEADER + 4;
++        assert_eq!(word(&buf, trailer_at), TRAILER_FORMAT_0);
++        assert_eq!(word(&buf, trailer_at + 4) as usize, TRAILER_AUDIT);
++        let mut token = AuditToken::default();
++        for i in 0..8 {
++            token.val[i] = word(&buf, trailer_at + 20 + i * 4);
++        }
++        assert_eq!(
++            crate::audit::audit_token_to_pid(token),
++            crate::process::getpid()
++        );
++        space::destroy(port);
++    }
++
++    #[test]
++    fn port_descriptor_transfers_a_named_memory_entry_sharing_pages() {
++        let page = super::super::info::page_size();
++        let mut size = page;
++        let mut mem = MACH_PORT_NULL;
++        // `VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_NAMED_CREATE`
++        let perm = 0x3 | 0x02_0000;
++        // SAFETY: valid out-parameters.
++        assert_eq!(
++            unsafe {
++                super::super::entry::mach_make_memory_entry_64(
++                    space::TASK_SELF,
++                    &mut size,
++                    0,
++                    perm,
++                    &mut mem,
++                    MACH_PORT_NULL,
++                )
++            },
++            KERN_SUCCESS
++        );
++        let mut src_addr = 0u64;
++        // SAFETY: valid out-parameter.
++        assert_eq!(
++            unsafe {
++                super::super::vm::mach_vm_map(
++                    space::TASK_SELF,
++                    &mut src_addr,
++                    page,
++                    0,
++                    super::super::local::VM_FLAGS_ANYWHERE,
++                    mem,
++                    0,
++                    0,
++                    0x3,
++                    0x3,
++                    1,
++                )
++            },
++            KERN_SUCCESS
++        );
++        // SAFETY: just mapped writable.
++        unsafe { *(src_addr as *mut u32) = 0xCAFE_BABE };
++
++        let mailbox = allocate_receive();
++        let mut descriptor = Vec::new();
++        descriptor.extend_from_slice(&1u32.to_le_bytes());
++        descriptor.extend_from_slice(&mem.to_le_bytes());
++        descriptor.extend_from_slice(&0u32.to_le_bytes());
++        descriptor.extend_from_slice(&[0, 0, COPY_SEND as u8, DESCRIPTOR_PORT]);
++        let mut sent = message(BITS_COMPLEX | MAKE_SEND, mailbox, MACH_PORT_NULL, 88, &descriptor);
++        // SAFETY: valid message buffer.
++        assert_eq!(
++            unsafe {
++                mach_msg(
++                    sent.as_mut_ptr().cast(),
++                    SEND_MSG,
++                    sent.len() as u32,
++                    0,
++                    MACH_PORT_NULL,
++                    0,
++                    MACH_PORT_NULL,
++                )
++            },
++            MACH_MSG_SUCCESS
++        );
++        let arrived = take(mailbox, 1000).expect("memory entry message");
++        let received_mem = word(&arrived, HEADER + BODY);
++        let mut dst_addr = 0u64;
++        // SAFETY: valid out-parameter.
++        assert_eq!(
++            unsafe {
++                super::super::vm::mach_vm_map(
++                    space::TASK_SELF,
++                    &mut dst_addr,
++                    page,
++                    0,
++                    super::super::local::VM_FLAGS_ANYWHERE,
++                    received_mem,
++                    0,
++                    0,
++                    0x3,
++                    0x3,
++                    1,
++                )
++            },
++            KERN_SUCCESS
++        );
++        // SAFETY: just mapped readable from the same backing object.
++        assert_eq!(unsafe { *(dst_addr as *const u32) }, 0xCAFE_BABE);
++
++        unsafe {
++            super::super::vm::vm_deallocate(space::TASK_SELF, src_addr, page);
++            super::super::vm::vm_deallocate(space::TASK_SELF, dst_addr, page);
++        }
++        space::mach_port_deallocate(space::TASK_SELF, mem);
++        space::mach_port_deallocate(space::TASK_SELF, received_mem);
++        space::destroy(mailbox);
++    }
++
++    #[test]
++    fn port_descriptor_transfers_a_fileport_whose_fd_reads_the_same_data() {
++        let mut fds = [0; 2];
++        // SAFETY: room for two pipe descriptors.
++        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
++        let mut fp = MACH_PORT_NULL;
++        // SAFETY: valid fd and writable out-parameter.
++        assert_eq!(unsafe { space::fileport_makeport(fds[0], &mut fp) }, 0);
++
++        let mailbox = allocate_receive();
++        let mut descriptor = Vec::new();
++        descriptor.extend_from_slice(&1u32.to_le_bytes());
++        descriptor.extend_from_slice(&fp.to_le_bytes());
++        descriptor.extend_from_slice(&0u32.to_le_bytes());
++        descriptor.extend_from_slice(&[0, 0, MOVE_SEND as u8, DESCRIPTOR_PORT]);
++        let mut sent = message(BITS_COMPLEX | MAKE_SEND, mailbox, MACH_PORT_NULL, 91, &descriptor);
++        // SAFETY: valid Mach message buffer.
++        assert_eq!(
++            unsafe {
++                mach_msg(
++                    sent.as_mut_ptr().cast(),
++                    SEND_MSG,
++                    sent.len() as u32,
++                    0,
++                    MACH_PORT_NULL,
++                    0,
++                    MACH_PORT_NULL,
++                )
++            },
++            MACH_MSG_SUCCESS
++        );
++        // `MOVE_SEND` consumed the original fileport right.
++        assert_eq!(space::fileport_makefd(fp), -1);
++
++        let arrived = take(mailbox, 1000).expect("fileport message");
++        let rx_fp = word(&arrived, HEADER + BODY);
++        let rx_fd = space::fileport_makefd(rx_fp);
++        assert!(rx_fd >= 0);
++        // SAFETY: valid pipe endpoints.
++        unsafe {
++            assert_eq!(libc::write(fds[1], b"mojo".as_ptr().cast(), 4), 4);
++            let mut buf = [0u8; 4];
++            assert_eq!(libc::read(rx_fd, buf.as_mut_ptr().cast(), 4), 4);
++            assert_eq!(&buf, b"mojo");
++            libc::close(rx_fd);
++            libc::close(fds[0]);
++            libc::close(fds[1]);
++        }
++        space::mach_port_deallocate(space::TASK_SELF, rx_fp);
++        space::destroy(mailbox);
++    }
++
++    #[test]
++    fn port_descriptor_transfers_task_self_and_special_rights() {
++        let mailbox = allocate_receive();
++        let mut descriptor = Vec::new();
++        descriptor.extend_from_slice(&2u32.to_le_bytes());
++        // First: TASK_SELF
++        descriptor.extend_from_slice(&space::TASK_SELF.to_le_bytes());
++        descriptor.extend_from_slice(&0u32.to_le_bytes());
++        descriptor.extend_from_slice(&[0, 0, COPY_SEND as u8, DESCRIPTOR_PORT]);
++        // Second: HOST_SELF
++        descriptor.extend_from_slice(&space::HOST_SELF.to_le_bytes());
++        descriptor.extend_from_slice(&0u32.to_le_bytes());
++        descriptor.extend_from_slice(&[0, 0, COPY_SEND as u8, DESCRIPTOR_PORT]);
++
++        let mut sent = message(BITS_COMPLEX | MAKE_SEND, mailbox, MACH_PORT_NULL, 92, &descriptor);
++        // SAFETY: valid Mach message buffer.
++        assert_eq!(
++            unsafe {
++                mach_msg(
++                    sent.as_mut_ptr().cast(),
++                    SEND_MSG,
++                    sent.len() as u32,
++                    0,
++                    MACH_PORT_NULL,
++                    0,
++                    MACH_PORT_NULL,
++                )
++            },
++            MACH_MSG_SUCCESS
++        );
++        let arrived = take(mailbox, 1000).expect("task/special message");
++        assert_eq!(word(&arrived, HEADER), 2);
++        assert_eq!(word(&arrived, HEADER + BODY), space::TASK_SELF);
++        assert_eq!(word(&arrived, HEADER + BODY + DESCRIPTOR), space::HOST_SELF);
++        space::destroy(mailbox);
++    }
++
++    #[test]
++    fn dead_name_notification_fires_when_receive_port_is_destroyed() {
++        let target = allocate_receive();
++        let notify = allocate_receive();
++        let address = space::address_of(target).unwrap();
++        let send = space::insert_send(address);
++
++        let mut prev = MACH_PORT_NULL;
++        // SAFETY: valid out-parameter.
++        assert_eq!(
++            unsafe {
++                space::mach_port_request_notification(
++                    space::TASK_SELF,
++                    send,
++                    space::NOTIFY_DEAD_NAME,
++                    0,
++                    notify,
++                    MAKE_SEND_ONCE,
++                    &mut prev,
++                )
++            },
++            KERN_SUCCESS
++        );
++        assert!(take(notify, 150).is_none(), "port is still alive");
++
++        // Destroying the receive right triggers MACH_NOTIFY_DEAD_NAME.
++        assert_eq!(space::destroy(target), KERN_SUCCESS);
++        let arrived = take(notify, 2000).expect("dead-name notification");
++        assert_eq!(word(&arrived, 20) as i32, space::NOTIFY_DEAD_NAME);
++        assert_eq!(word(&arrived, HEADER + 8), send);
++
++        // Both the notification's dead-name reference and the original send
++        // reference balance cleanly to zero.
++        assert_eq!(space::mach_port_deallocate(space::TASK_SELF, send), KERN_SUCCESS);
++        assert_eq!(space::mach_port_deallocate(space::TASK_SELF, send), KERN_SUCCESS);
++        assert_eq!(
++            space::mach_port_deallocate(space::TASK_SELF, send),
++            KERN_INVALID_NAME
++        );
++        space::destroy(notify);
++    }
++
++    /// Chromium's `ChannelMac` sequence: construct a combined receive+send port,
++    /// register `MACH_NOTIFY_DEAD_NAME` on it before moving the receive right to
++    /// the peer, then expect the notification when the peer destroys the port.
++    #[test]
++    fn dead_name_notification_registered_before_move_receive_fires_when_peer_destroys_port() {
++        #[repr(C)]
++        struct Options {
++            flags: u32,
++            qlimit: u32,
++            reserved: [u64; 2],
++        }
++        let mut opts = Options {
++            flags: 0x10, // MPO_INSERT_SEND_RIGHT
++            qlimit: 0,
++            reserved: [0; 2],
++        };
++        let mut port = MACH_PORT_NULL;
++        // SAFETY: valid options struct and out-parameter.
++        assert_eq!(
++            unsafe { space::mach_port_construct(space::TASK_SELF, (&raw mut opts).cast(), 0, &mut port) },
++            KERN_SUCCESS
++        );
++        let notify = allocate_receive();
++        let mailbox = allocate_receive();
++        let mut prev = MACH_PORT_NULL;
++        // SAFETY: valid out-parameter.
++        assert_eq!(
++            unsafe {
++                space::mach_port_request_notification(
++                    space::TASK_SELF,
++                    port,
++                    space::NOTIFY_DEAD_NAME,
++                    0,
++                    notify,
++                    MAKE_SEND_ONCE,
++                    &mut prev,
++                )
++            },
++            KERN_SUCCESS
++        );
++
++        // Move the receive right out of `port` (leaving our send right under `port`).
++        let mut descriptor = Vec::new();
++        descriptor.extend_from_slice(&1u32.to_le_bytes());
++        descriptor.extend_from_slice(&port.to_le_bytes());
++        descriptor.extend_from_slice(&0u32.to_le_bytes());
++        descriptor.extend_from_slice(&[0, 0, MOVE_RECEIVE as u8, DESCRIPTOR_PORT]);
++        let mut sent = message(BITS_COMPLEX | MAKE_SEND, mailbox, MACH_PORT_NULL, 12, &descriptor);
++        // SAFETY: valid Mach message buffer.
++        assert_eq!(
++            unsafe {
++                mach_msg(
++                    sent.as_mut_ptr().cast(),
++                    SEND_MSG,
++                    sent.len() as u32,
++                    0,
++                    MACH_PORT_NULL,
++                    0,
++                    MACH_PORT_NULL,
++                )
++            },
++            MACH_MSG_SUCCESS
++        );
++        let moved_msg = take(mailbox, 1000).expect("moved receive right");
++        let peer_receive = word(&moved_msg, HEADER + BODY);
++        assert!(take(notify, 150).is_none(), "peer still holds receive right");
++
++        assert_eq!(space::destroy(peer_receive), KERN_SUCCESS);
++        let arrived = take(notify, 2000).expect("dead-name notification after move_receive");
++        assert_eq!(word(&arrived, 20) as i32, space::NOTIFY_DEAD_NAME);
++        assert_eq!(word(&arrived, HEADER + 8), port);
++
++        assert_eq!(space::mach_port_deallocate(space::TASK_SELF, port), KERN_SUCCESS);
++        assert_eq!(space::mach_port_deallocate(space::TASK_SELF, port), KERN_SUCCESS);
++        space::destroy(notify);
++        space::destroy(mailbox);
++    }
+ }
+diff --git a/crates/darwin/src/mach/senders.rs b/crates/darwin/src/mach/senders.rs
+index 9fb006a8..d00f37df 100644
+--- a/crates/darwin/src/mach/senders.rs
++++ b/crates/darwin/src/mach/senders.rs
+@@ -1,6 +1,8 @@
+ use std::ffi::c_int;
++use std::os::fd::IntoRawFd;
+ use std::sync::Mutex;
+ 
++use super::space::Name;
+ use super::wire::Address;
+ 
+ struct Request {
+@@ -17,14 +19,27 @@ struct Entry {
+     request: Option<Request>,
+ }
+ 
++/// A `MACH_NOTIFY_DEAD_NAME` watch on a send right in this task's space.
++///
++/// `claim` is a duplicated client-end stream fd connected to the target port's
++/// `mach-senders` listener; when the target receive port is destroyed or its
++/// owning process exits, the peer end closes and `poll` wakes with EOF/POLLHUP.
++struct DeadWatch {
++    name: Name,
++    claim: c_int,
++    notify: Address,
++}
++
+ struct Registry {
+     entries: Vec<Entry>,
++    dead_watches: Vec<DeadWatch>,
+     owner: u32,
+     wake: Option<(c_int, c_int)>,
+ }
+ 
+ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+     entries: Vec::new(),
++    dead_watches: Vec::new(),
+     owner: 0,
+     wake: None,
+ });
+@@ -46,6 +61,10 @@ fn prepare(registry: &mut Registry) -> bool {
+             unsafe { libc::close(claim) };
+         }
+     }
++    for watch in registry.dead_watches.drain(..) {
++        // SAFETY: a duplicated claim descriptor owned by this registry.
++        unsafe { libc::close(watch.claim) };
++    }
+     let mut pipe = [0 as c_int; 2];
+     // SAFETY: a two-element array, as `pipe` requires.
+     if unsafe { libc::pipe(pipe.as_mut_ptr()) } < 0 {
+@@ -139,11 +158,52 @@ pub fn request(address: Address, notify: Option<Address>, sync: u32) -> bool {
+     true
+ }
+ 
++/// Watch `claim` for peer close and deliver `MACH_NOTIFY_DEAD_NAME` for `name`
++/// to `notify` when the target receive port dies.
++pub fn watch_dead_name(name: Name, claim: std::os::fd::OwnedFd, notify: Address) -> bool {
++    let mut registry = lock();
++    if !prepare(&mut registry) {
++        return false;
++    }
++    if let Some(pos) = registry.dead_watches.iter().position(|w| w.name == name) {
++        let old = registry.dead_watches.swap_remove(pos);
++        // SAFETY: old duplicated claim fd owned by this registry.
++        unsafe { libc::close(old.claim) };
++    }
++    let fd = claim.into_raw_fd();
++    // SAFETY: newly owned non-blocking stream fd.
++    unsafe {
++        let flags = libc::fcntl(fd, libc::F_GETFL);
++        if flags >= 0 {
++            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
++        }
++    }
++    registry.dead_watches.push(DeadWatch {
++        name,
++        claim: fd,
++        notify,
++    });
++    wake(&registry);
++    true
++}
++
++/// Remove any pending `MACH_NOTIFY_DEAD_NAME` watch for `name`.
++pub fn unwatch_dead_name(name: Name) {
++    let mut registry = lock();
++    if let Some(pos) = registry.dead_watches.iter().position(|w| w.name == name) {
++        let old = registry.dead_watches.swap_remove(pos);
++        // SAFETY: duplicated claim fd owned by this registry.
++        unsafe { libc::close(old.claim) };
++        wake(&registry);
++    }
++}
++
+ fn run(wake_read: c_int, owner: u32) {
+     enum What {
+         Wake,
+         Listener(Address, c_int),
+         Claim(Address, c_int),
++        DeadWatch(Name, c_int),
+     }
+     loop {
+         let mut what = vec![What::Wake];
+@@ -173,6 +233,14 @@ fn run(wake_read: c_int, owner: u32) {
+                     });
+                 }
+             }
++            for watch in &registry.dead_watches {
++                what.push(What::DeadWatch(watch.name, watch.claim));
++                polled.push(libc::pollfd {
++                    fd: watch.claim,
++                    events: libc::POLLIN,
++                    revents: 0,
++                });
++            }
+         }
+         // SAFETY: `polled` is exactly the live `pollfd`s the count names.
+         let rc = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, -1) };
+@@ -181,6 +249,7 @@ fn run(wake_read: c_int, owner: u32) {
+         }
+ 
+         let mut due = Vec::new();
++        let mut due_dead = Vec::new();
+         {
+             let mut registry = lock();
+             if registry.owner != owner {
+@@ -229,6 +298,21 @@ fn run(wake_read: c_int, owner: u32) {
+                             unsafe { libc::close(*fd) };
+                         }
+                     }
++                    What::DeadWatch(name, fd) => {
++                        let Some(pos) = registry
++                            .dead_watches
++                            .iter()
++                            .position(|w| w.name == *name && w.claim == *fd)
++                        else {
++                            continue;
++                        };
++                        if closed(*fd) {
++                            let watch = registry.dead_watches.swap_remove(pos);
++                            // SAFETY: duplicated claim fd owned by this registry.
++                            unsafe { libc::close(watch.claim) };
++                            due_dead.push((watch.notify, watch.name));
++                        }
++                    }
+                 }
+             }
+             for entry in &mut registry.entries {
+@@ -246,6 +330,10 @@ fn run(wake_read: c_int, owner: u32) {
+         for (notify, made) in due {
+             super::msg::deliver_no_senders(notify, made);
+         }
++        for (notify, name) in due_dead {
++            super::space::mark_dead_for_notification(name);
++            super::msg::deliver_dead_name(notify, name);
++        }
+     }
+ }
+ 
 diff --git a/crates/darwin/src/mach/space.rs b/crates/darwin/src/mach/space.rs
-index 97bf5196..8d6c2009 100644
+index 97bf5196..2e667223 100644
 --- a/crates/darwin/src/mach/space.rs
 +++ b/crates/darwin/src/mach/space.rs
-@@ -510,6 +510,69 @@ pub unsafe extern "C" fn mach_port_allocate(task: Name, right: u32, out: *mut Na
+@@ -51,7 +51,15 @@ const FIRST_DYNAMIC: Name = 0x1003;
+ pub enum Right {
+     /// The receiving end. Held by `Arc` because a port set names its members and
+     /// a receive in progress must keep the socket alive.
+-    Receive(Arc<Receiver>),
++    ///
++    /// A single Mach port name can simultaneously hold a receive right and one
++    /// or more send references (via `mach_port_insert_right` or
++    /// `mach_port_construct` with `MPO_INSERT_SEND_RIGHT`).
++    Receive {
++        port: Arc<Receiver>,
++        send_refs: u32,
++        send_claim: Option<OwnedFd>,
++    },
+     /// A send right: the address of somebody else's receive right, and the user
+     /// reference count Mach makes the caller balance.
+     ///
+@@ -77,6 +85,11 @@ pub enum Right {
+         entry: Arc<super::entry::Entry>,
+         refs: u32,
+     },
++    /// A send right wrapping a duplicated file descriptor, from `fileport_makeport`.
++    FilePort {
++        fd: Arc<OwnedFd>,
++        refs: u32,
++    },
+     /// A send right to a task: another guest's, from `task_for_pid`, by its
+     /// guest pid. Every question about the task goes to the process server,
+     /// and every change to it to the task itself through the server.
+@@ -95,7 +108,13 @@ pub enum Right {
+ impl Right {
+     fn type_bits(&self) -> u32 {
+         match self {
+-            Right::Receive(_) => type_of(RIGHT_RECEIVE),
++            Right::Receive { send_refs, .. } => {
++                let mut bits = type_of(RIGHT_RECEIVE);
++                if *send_refs > 0 {
++                    bits |= type_of(RIGHT_SEND);
++                }
++                bits
++            }
+             Right::Send { .. } => type_of(RIGHT_SEND),
+             Right::SendOnce { .. } => type_of(RIGHT_SEND_ONCE),
+             Right::Set(_) => type_of(RIGHT_PORT_SET),
+@@ -105,7 +124,10 @@ impl Right {
+             // it as a send right because that is what the task and host ports
+             // are on a real system.
+             Right::Semaphore(_) | Right::Special => type_of(RIGHT_SEND),
+-            Right::Task { .. } | Right::Thread { .. } | Right::Memory { .. } => type_of(RIGHT_SEND),
++            Right::Task { .. }
++            | Right::Thread { .. }
++            | Right::Memory { .. }
++            | Right::FilePort { .. } => type_of(RIGHT_SEND),
+         }
+     }
+ }
+@@ -158,7 +180,7 @@ pub fn destination(name: Name) -> Result<(Address, bool), i32> {
+         Some(Right::Send { address, .. }) => Ok((*address, false)),
+         Some(Right::SendOnce { address }) => Ok((*address, true)),
+         // A receive right is a legal destination: a task can send to itself.
+-        Some(Right::Receive(port)) => Ok((port.address(), false)),
++        Some(Right::Receive { port, .. }) => Ok((port.address(), false)),
+         Some(Right::Dead { .. }) => Err(MACH_SEND_INVALID_DEST),
+         Some(_) => Err(MACH_SEND_INVALID_RIGHT),
+         None => Err(MACH_SEND_INVALID_DEST),
+@@ -169,7 +191,7 @@ pub fn destination(name: Name) -> Result<(Address, bool), i32> {
+ pub fn receiver(name: Name) -> Option<Arc<Receiver>> {
+     let guard = space().read().unwrap_or_else(|e| e.into_inner());
+     match guard.names.get(&name) {
+-        Some(Right::Receive(port)) => Some(port.clone()),
++        Some(Right::Receive { port, .. }) => Some(port.clone()),
+         _ => None,
+     }
+ }
+@@ -194,7 +216,7 @@ pub fn members(name: Name) -> Option<Vec<Name>> {
+ pub fn address_of(name: Name) -> Option<Address> {
+     let guard = space().read().unwrap_or_else(|e| e.into_inner());
+     match guard.names.get(&name) {
+-        Some(Right::Receive(port)) => Some(port.address()),
++        Some(Right::Receive { port, .. }) => Some(port.address()),
+         Some(Right::Send { address, .. }) | Some(Right::SendOnce { address }) => Some(*address),
+         _ => None,
+     }
+@@ -209,18 +231,47 @@ pub fn address_of(name: Name) -> Option<Address> {
+ /// socket another process now owns.
+ pub fn move_receive(name: Name) -> Result<Receiver, i32> {
+     let taken = with(|space| match space.names.get(&name) {
+-        Some(Right::Receive(_)) => space.names.remove(&name),
++        Some(Right::Receive { .. }) => space.names.remove(&name),
+         Some(_) => None,
+         None => None,
+     });
+-    let Some(Right::Receive(port)) = taken else {
++    let Some(Right::Receive {
++        port,
++        send_refs,
++        send_claim,
++    }) = taken
++    else {
+         return Err(MACH_SEND_INVALID_RIGHT);
+     };
++    let address = port.address();
+     match Arc::try_unwrap(port) {
+-        Ok(port) => Ok(port),
++        Ok(port) => {
++            if send_refs > 0 {
++                with(|space| {
++                    space.names.insert(
++                        name,
++                        Right::Send {
++                            address,
++                            refs: send_refs,
++                            claim: send_claim,
++                        },
++                    );
++                });
++            }
++            Ok(port)
++        }
+         Err(shared) => {
+             // Put it back: the caller still holds the right it asked to move.
+-            with(|space| space.names.insert(name, Right::Receive(shared)));
++            with(|space| {
++                space.names.insert(
++                    name,
++                    Right::Receive {
++                        port: shared,
++                        send_refs,
++                        send_claim,
++                    },
++                )
++            });
+             Err(MACH_SEND_INVALID_RIGHT)
+         }
+     }
+@@ -433,7 +484,11 @@ pub fn insert_send_once(address: Address) -> Name {
+ 
+ /// Add a receive right this process has just acquired.
+ pub fn insert_receive(port: Receiver) -> Name {
+-    insert(Right::Receive(Arc::new(port)))
++    insert(Right::Receive {
++        port: Arc::new(port),
++        send_refs: 0,
++        send_claim: None,
++    })
+ }
+ 
+ /// Drop one user reference to `name`, removing it when the last one goes.
+@@ -449,35 +504,56 @@ fn release(space: &mut Space, name: Name) -> i32 {
+         | Right::Dead { refs }
+         | Right::Task { refs, .. }
+         | Right::Thread { refs, .. }
+-        | Right::Memory { refs, .. } => {
++        | Right::Memory { refs, .. }
++        | Right::FilePort { refs, .. } => {
+             *refs -= 1;
+             if *refs == 0 {
+                 space.names.remove(&name);
++                super::senders::unwatch_dead_name(name);
+             }
+             KERN_SUCCESS
+         }
+         Right::SendOnce { .. } => {
+             space.names.remove(&name);
++            super::senders::unwatch_dead_name(name);
++            KERN_SUCCESS
++        }
++        Right::Receive {
++            send_refs,
++            send_claim,
++            ..
++        } => {
++            // `mach_port_deallocate` on a receive-only right is an error on a
++            // real system; when a send right shares the same name, it drops one
++            // send reference and leaves the receive right intact.
++            if *send_refs == 0 {
++                return KERN_INVALID_RIGHT;
++            }
++            *send_refs -= 1;
++            if *send_refs == 0 {
++                *send_claim = None;
++            }
+             KERN_SUCCESS
+         }
+-        // `mach_port_deallocate` on a receive right is an error on a real
+-        // system, and the mistake it catches - deallocating the port you are
+-        // about to listen on - is one worth still catching here.
+-        Right::Receive(_) | Right::Set(_) => KERN_INVALID_RIGHT,
++        Right::Set(_) => KERN_INVALID_RIGHT,
+         Right::Semaphore(_) | Right::Special => KERN_SUCCESS,
+     }
+ }
+ 
+ /// Remove `name` and everything behind it, whatever kind of right it is.
+ pub fn destroy(name: Name) -> i32 {
+-    with(|space| match space.names.remove(&name) {
++    let rc = with(|space| match space.names.remove(&name) {
+         Some(Right::Set(members)) => {
+             let _ = members;
+             KERN_SUCCESS
+         }
+         Some(_) => KERN_SUCCESS,
+         None => KERN_INVALID_NAME,
+-    })
++    });
++    if rc == KERN_SUCCESS {
++        super::senders::unwatch_dead_name(name);
++    }
++    rc
+ }
+ 
+ /// `kern_return_t mach_port_allocate(ipc_space_t, mach_port_right_t, mach_port_name_t *)`
+@@ -510,6 +586,137 @@ pub unsafe extern "C" fn mach_port_allocate(task: Name, right: u32, out: *mut Na
      KERN_SUCCESS
  }
  
++/// `MPO_INSERT_SEND_RIGHT`, from `<mach/port.h>`: `mach_port_construct` inserts
++/// one send reference under the same port name as the new receive right.
++const MPO_INSERT_SEND_RIGHT: u32 = 0x10;
++
 +/// `kern_return_t mach_port_construct(ipc_space_t, mach_port_options_ptr_t, mach_port_context_t, mach_port_name_t *)`
 +pub unsafe extern "C" fn mach_port_construct(
 +    task: Name,
-+    _options: *mut std::ffi::c_void,
++    options: *mut std::ffi::c_void,
 +    _context: u64,
 +    out: *mut Name,
 +) -> i32 {
-+    unsafe { mach_port_allocate(task, RIGHT_RECEIVE, out) }
++    if out.is_null() {
++        return KERN_INVALID_ADDRESS;
++    }
++    if task != TASK_SELF {
++        return KERN_INVALID_TASK;
++    }
++    // SAFETY: `options`, when non-null, points to `mach_port_options_t` whose
++    // first field is `uint32_t flags`.
++    let flags = if options.is_null() {
++        0
++    } else {
++        unsafe { options.cast::<u32>().read_unaligned() }
++    };
++    let port = match Receiver::bind() {
++        Ok(port) => port,
++        Err(_) => return KERN_RESOURCE_SHORTAGE,
++    };
++    let (send_refs, send_claim) = if flags & MPO_INSERT_SEND_RIGHT != 0 {
++        (1, super::wire::claim(port.address()))
++    } else {
++        (0, None)
++    };
++    let name = insert(Right::Receive {
++        port: Arc::new(port),
++        send_refs,
++        send_claim,
++    });
++    // SAFETY: the caller's `mach_port_name_t`.
++    unsafe { out.write(name) };
++    KERN_SUCCESS
 +}
 +
 +/// `kern_return_t mach_port_destruct(ipc_space_t, mach_port_name_t, mach_port_delta_t, mach_port_context_t)`
 +pub extern "C" fn mach_port_destruct(
 +    task: Name,
 +    name: Name,
-+    _srdelta: i32,
++    srdelta: i32,
 +    _guard: u64,
 +) -> i32 {
 +    if task != TASK_SELF {
 +        return KERN_INVALID_TASK;
 +    }
-+    destroy(name)
++    with(|space| match space.names.get(&name) {
++        Some(Right::Receive { send_refs, .. }) => {
++            let updated = *send_refs as i64 + srdelta as i64;
++            if updated < 0 {
++                return KERN_INVALID_VALUE;
++            }
++            if updated > u32::MAX as i64 {
++                return KERN_UREFS_OVERFLOW;
++            }
++            let Some(Right::Receive {
++                port,
++                send_claim,
++                ..
++            }) = space.names.remove(&name)
++            else {
++                return KERN_INVALID_NAME;
++            };
++            if updated > 0 {
++                let address = port.address();
++                space.names.insert(
++                    name,
++                    Right::Send {
++                        address,
++                        refs: updated as u32,
++                        claim: send_claim.or_else(|| super::wire::claim(address)),
++                    },
++                );
++            }
++            KERN_SUCCESS
++        }
++        Some(_) => {
++            space.names.remove(&name);
++            KERN_SUCCESS
++        }
++        None => KERN_INVALID_NAME,
++    })
 +}
 +
 +/// `kern_return_t mach_port_extract_member(ipc_space_t, mach_port_name_t, mach_port_name_t pset)`
@@ -1126,6 +3247,449 @@ index 97bf5196..8d6c2009 100644
  /// `kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t)`
  pub extern "C" fn mach_port_deallocate(task: Name, name: Name) -> i32 {
      if task != TASK_SELF {
+@@ -539,15 +746,61 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta:
+         let Some(held) = space.names.get_mut(&name) else {
+             return KERN_INVALID_NAME;
+         };
+-        if held.type_bits() != type_of(right) {
++        if held.type_bits() & type_of(right) == 0 {
+             return KERN_INVALID_RIGHT;
+         }
+         match held {
++            Right::Receive {
++                send_refs,
++                send_claim,
++                ..
++            } => match right {
++                RIGHT_SEND => {
++                    let updated = *send_refs as i64 + delta as i64;
++                    if updated < 0 {
++                        return KERN_INVALID_VALUE;
++                    }
++                    if updated > u32::MAX as i64 {
++                        return KERN_UREFS_OVERFLOW;
++                    }
++                    *send_refs = updated as u32;
++                    if *send_refs == 0 {
++                        *send_claim = None;
++                    }
++                    KERN_SUCCESS
++                }
++                RIGHT_RECEIVE => match delta {
++                    0 => KERN_SUCCESS,
++                    -1 => {
++                        if let Some(Right::Receive {
++                            port,
++                            send_refs,
++                            send_claim,
++                        }) = space.names.remove(&name)
++                            && send_refs > 0
++                        {
++                            let address = port.address();
++                            space.names.insert(
++                                name,
++                                Right::Send {
++                                    address,
++                                    refs: send_refs,
++                                    claim: send_claim,
++                                },
++                            );
++                        }
++                        KERN_SUCCESS
++                    }
++                    _ => KERN_INVALID_VALUE,
++                },
++                _ => KERN_INVALID_RIGHT,
++            },
+             Right::Send { refs, .. }
+             | Right::Dead { refs }
+             | Right::Task { refs, .. }
+             | Right::Thread { refs, .. }
+-            | Right::Memory { refs, .. } => {
++            | Right::Memory { refs, .. }
++            | Right::FilePort { refs, .. } => {
+                 let updated = *refs as i64 + delta as i64;
+                 if updated < 0 {
+                     return KERN_INVALID_VALUE;
+@@ -561,8 +814,7 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta:
+                 }
+                 KERN_SUCCESS
+             }
+-            // A receive right and a port set have exactly one reference, so the
+-            // only legal delta is the one that destroys them.
++            // A port set and send-once right have a single reference.
+             _ => match delta {
+                 0 => KERN_SUCCESS,
+                 -1 => {
+@@ -597,12 +849,20 @@ pub unsafe extern "C" fn mach_port_get_refs(
+     let Some(held) = guard.names.get(&name) else {
+         return KERN_INVALID_NAME;
+     };
+-    let refs = match (held, held.type_bits() == type_of(right)) {
+-        (_, false) => 0,
+-        (Right::Send { refs, .. } | Right::Dead { refs } | Right::Memory { refs, .. }, true) => {
+-            *refs
+-        }
+-        (_, true) => 1,
++    let refs = match held {
++        Right::Receive { send_refs, .. } => match right {
++            RIGHT_RECEIVE => 1,
++            RIGHT_SEND => *send_refs,
++            _ => 0,
++        },
++        _ if held.type_bits() & type_of(right) == 0 => 0,
++        Right::Send { refs, .. }
++        | Right::Dead { refs }
++        | Right::Task { refs, .. }
++        | Right::Thread { refs, .. }
++        | Right::Memory { refs, .. }
++        | Right::FilePort { refs, .. } => *refs,
++        _ => 1,
+     };
+     // SAFETY: the caller's `mach_port_urefs_t`.
+     unsafe { out.write(refs) };
+@@ -627,19 +887,64 @@ pub extern "C" fn mach_port_insert_right(
+         return KERN_INVALID_CAPABILITY;
+     };
+     with(|space| {
+-        if space.names.contains_key(&name) && name != right {
+-            return KERN_RIGHT_EXISTS;
++        let is_send = matches!(
++            disposition,
++            super::msg::MAKE_SEND | super::msg::COPY_SEND | super::msg::MOVE_SEND
++        );
++        let is_send_once = matches!(
++            disposition,
++            super::msg::MAKE_SEND_ONCE | super::msg::MOVE_SEND_ONCE
++        );
++        if !is_send && !is_send_once {
++            return KERN_INVALID_VALUE;
+         }
+-        let inserted = match disposition {
+-            super::msg::MAKE_SEND | super::msg::COPY_SEND | super::msg::MOVE_SEND => Right::Send {
++        if let Some(existing) = space.names.get_mut(&name) {
++            match existing {
++                Right::Receive {
++                    port,
++                    send_refs,
++                    send_claim,
++                } if is_send && port.address() == address => {
++                    *send_refs = send_refs.saturating_add(1);
++                    if send_claim.is_none() {
++                        *send_claim = super::wire::claim(address);
++                    }
++                    if disposition == super::msg::MOVE_SEND && name != right {
++                        release(space, right);
++                    }
++                    return KERN_SUCCESS;
++                }
++                Right::Send {
++                    address: existing_addr,
++                    refs,
++                    ..
++                } if is_send && *existing_addr == address => {
++                    *refs = refs.saturating_add(1);
++                    if disposition == super::msg::MOVE_SEND && name != right {
++                        release(space, right);
++                    }
++                    return KERN_SUCCESS;
++                }
++                _ => return KERN_RIGHT_EXISTS,
++            }
++        }
++        let inserted = if is_send {
++            Right::Send {
+                 address,
+                 refs: 1,
+                 claim: super::wire::claim(address),
+-            },
+-            super::msg::MAKE_SEND_ONCE | super::msg::MOVE_SEND_ONCE => Right::SendOnce { address },
+-            _ => return KERN_INVALID_VALUE,
++            }
++        } else {
++            Right::SendOnce { address }
+         };
+         space.names.insert(name, inserted);
++        if matches!(
++            disposition,
++            super::msg::MOVE_SEND | super::msg::MOVE_SEND_ONCE
++        ) && name != right
++        {
++            release(space, right);
++        }
+         KERN_SUCCESS
+     })
+ }
+@@ -785,6 +1090,60 @@ pub extern "C" fn mach_port_set_attributes(
+ 
+ /// `MACH_NOTIFY_NO_SENDERS`, from `<mach/notify.h>`: `MACH_NOTIFY_FIRST + 6`.
+ pub const NOTIFY_NO_SENDERS: i32 = 0o106;
++/// `MACH_NOTIFY_DEAD_NAME`, from `<mach/notify.h>`: `MACH_NOTIFY_FIRST + 8`.
++pub const NOTIFY_DEAD_NAME: i32 = 0o110;
++
++/// Convert a send right whose receive port died into a `Right::Dead` and add
++/// the dead-name user reference carried by `MACH_NOTIFY_DEAD_NAME`.
++pub fn mark_dead_for_notification(name: Name) {
++    with(|space| match space.names.get(&name) {
++        Some(Right::Send { refs, .. }) => {
++            let refs = refs.saturating_add(1);
++            space.names.insert(name, Right::Dead { refs });
++        }
++        Some(Right::SendOnce { .. }) => {
++            space.names.insert(name, Right::Dead { refs: 2 });
++        }
++        Some(Right::Dead { refs }) => {
++            let refs = refs.saturating_add(1);
++            space.names.insert(name, Right::Dead { refs });
++        }
++        _ => {}
++    });
++}
++
++fn dead_name_claim(name: Name) -> Option<OwnedFd> {
++    use std::os::fd::{AsRawFd, FromRawFd};
++    let (existing_fd, address) = with_right(name, |right| match right {
++        Right::Send { address, claim, .. } => (
++            claim.as_ref().map(|fd| {
++                // SAFETY: `F_DUPFD_CLOEXEC` duplicates a live claim fd.
++                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) }
++            }),
++            Some(*address),
++        ),
++        Right::Receive {
++            port,
++            send_refs,
++            send_claim,
++        } if *send_refs > 0 => (
++            send_claim.as_ref().map(|fd| {
++                // SAFETY: `F_DUPFD_CLOEXEC` duplicates a live claim fd.
++                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) }
++            }),
++            Some(port.address()),
++        ),
++        Right::SendOnce { address } => (None, Some(*address)),
++        _ => (None, None),
++    })?;
++    if let Some(fd) = existing_fd
++        && fd >= 0
++    {
++        // SAFETY: freshly duplicated fd from `F_DUPFD_CLOEXEC`.
++        return Some(unsafe { OwnedFd::from_raw_fd(fd) });
++    }
++    address.and_then(super::wire::claim)
++}
+ 
+ /// `kern_return_t mach_port_request_notification(ipc_space_t, mach_port_name_t,
+ /// mach_msg_id_t, mach_port_mscount_t, mach_port_name_t notify,
+@@ -814,7 +1173,7 @@ pub unsafe extern "C" fn mach_port_request_notification(
+     if task != TASK_SELF {
+         return KERN_INVALID_TASK;
+     }
+-    let held = with_right(name, |right| matches!(right, Right::Receive(_)));
++    let held = with_right(name, |right| matches!(right, Right::Receive { .. }));
+     let Some(is_receive) = held else {
+         return KERN_INVALID_NAME;
+     };
+@@ -846,6 +1205,26 @@ pub unsafe extern "C" fn mach_port_request_notification(
+     {
+         return KERN_SUCCESS;
+     }
++    if id == NOTIFY_DEAD_NAME {
++        let Some(dest) = destination else {
++            super::senders::unwatch_dead_name(name);
++            return KERN_SUCCESS;
++        };
++        if let Some(claim) = dead_name_claim(name) {
++            if super::senders::watch_dead_name(name, claim, dest) {
++                return KERN_SUCCESS;
++            }
++        } else if with_right(name, |r| {
++            matches!(r, Right::Dead { .. })
++                || matches!(r, Right::Send { address, .. } | Right::SendOnce { address } if !super::wire::is_bound(*address))
++        }) == Some(true)
++        {
++            mark_dead_for_notification(name);
++            super::msg::deliver_dead_name(dest, name);
++            return KERN_SUCCESS;
++        }
++        return KERN_SUCCESS;
++    }
+     announce_undelivered_notifications(id);
+     KERN_SUCCESS
+ }
+@@ -861,6 +1240,70 @@ fn announce_undelivered_notifications(id: i32) {
+     }
+ }
+ 
++/// The duplicated descriptor carried by a fileport right, if `name` is one.
++pub fn fileport_fd(name: Name) -> Option<Arc<OwnedFd>> {
++    with_right(name, |right| match right {
++        Right::FilePort { fd, .. } => Some(fd.clone()),
++        _ => None,
++    })
++    .flatten()
++}
++
++/// `int fileport_makeport(int fd, fileport_t *port)`
++///
++/// Duplicates `fd` into a Mach send right that can cross `mach_msg` and be
++/// unwrapped with [`fileport_makefd`].
++///
++/// # Safety
++///
++/// `out` is a writable `mach_port_name_t`.
++pub unsafe extern "C" fn fileport_makeport(fd: libc::c_int, out: *mut Name) -> libc::c_int {
++    use std::os::fd::FromRawFd;
++    if out.is_null() {
++        crate::errno::set(libc::EFAULT);
++        return -1;
++    }
++    // SAFETY: `F_DUPFD_CLOEXEC` only inspects `fd` and returns a new cloexec fd or -1.
++    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
++    if duped < 0 {
++        let err = std::io::Error::last_os_error()
++            .raw_os_error()
++            .unwrap_or(libc::EBADF);
++        crate::errno::set(err);
++        return -1;
++    }
++    // SAFETY: `duped` is a freshly duplicated descriptor now owned by this right.
++    let owned = unsafe { OwnedFd::from_raw_fd(duped) };
++    let name = insert(Right::FilePort {
++        fd: Arc::new(owned),
++        refs: 1,
++    });
++    // SAFETY: the caller's `fileport_t *`.
++    unsafe { out.write(name) };
++    0
++}
++
++/// `int fileport_makefd(fileport_t port)`
++///
++/// Duplicates the descriptor wrapped by `port` into the caller's fd table.
++pub extern "C" fn fileport_makefd(port: Name) -> libc::c_int {
++    use std::os::fd::AsRawFd;
++    let Some(fd) = fileport_fd(port) else {
++        crate::errno::set(libc::EINVAL);
++        return -1;
++    };
++    // SAFETY: `fd` is an open descriptor owned by `Right::FilePort`.
++    let duped = unsafe { libc::dup(fd.as_raw_fd()) };
++    if duped < 0 {
++        let err = std::io::Error::last_os_error()
++            .raw_os_error()
++            .unwrap_or(libc::EMFILE);
++        crate::errno::set(err);
++        return -1;
++    }
++    duped
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -993,4 +1436,101 @@ mod tests {
+         drop(held);
+         assert!(move_receive(name).is_ok());
+     }
++
++    #[test]
++    fn inserting_a_send_right_on_a_receive_name_keeps_both_rights_independently() {
++        let mut port = MACH_PORT_NULL;
++        // SAFETY: live local out-parameter.
++        assert_eq!(
++            unsafe { mach_port_allocate(TASK_SELF, RIGHT_RECEIVE, &mut port) },
++            KERN_SUCCESS
++        );
++        assert_eq!(
++            mach_port_insert_right(TASK_SELF, port, port, super::super::msg::MAKE_SEND),
++            KERN_SUCCESS
++        );
++        assert!(receiver(port).is_some(), "receive right survives insert_right");
++
++        let mut bits = 0;
++        // SAFETY: live local out-parameter.
++        assert_eq!(unsafe { mach_port_type(TASK_SELF, port, &mut bits) }, KERN_SUCCESS);
++        assert_eq!(bits, type_of(RIGHT_RECEIVE) | type_of(RIGHT_SEND));
++
++        let mut send_refs = 0;
++        assert_eq!(
++            unsafe { mach_port_get_refs(TASK_SELF, port, RIGHT_SEND, &mut send_refs) },
++            KERN_SUCCESS
++        );
++        assert_eq!(send_refs, 1);
++
++        // Deallocating drops only the send right and leaves the receive right usable.
++        assert_eq!(mach_port_deallocate(TASK_SELF, port), KERN_SUCCESS);
++        assert!(receiver(port).is_some(), "receive right remains after deallocating send");
++        assert_eq!(mach_port_deallocate(TASK_SELF, port), KERN_INVALID_RIGHT);
++        assert_eq!(mach_port_destroy(TASK_SELF, port), KERN_SUCCESS);
++    }
++
++    #[test]
++    fn mach_port_construct_with_insert_send_right_and_destruct_balance_refs() {
++        #[repr(C)]
++        struct Options {
++            flags: u32,
++            qlimit: u32,
++            reserved: [u64; 2],
++        }
++        let mut opts = Options {
++            flags: MPO_INSERT_SEND_RIGHT,
++            qlimit: 0,
++            reserved: [0; 2],
++        };
++        let mut port = MACH_PORT_NULL;
++        // SAFETY: valid options struct and out-parameter.
++        assert_eq!(
++            unsafe {
++                mach_port_construct(
++                    TASK_SELF,
++                    (&raw mut opts).cast(),
++                    0,
++                    &mut port,
++                )
++            },
++            KERN_SUCCESS
++        );
++        let mut bits = 0;
++        assert_eq!(unsafe { mach_port_type(TASK_SELF, port, &mut bits) }, KERN_SUCCESS);
++        assert_eq!(bits, type_of(RIGHT_RECEIVE) | type_of(RIGHT_SEND));
++
++        // Destructing with srdelta = 0 removes the receive right and keeps the send right.
++        assert_eq!(mach_port_destruct(TASK_SELF, port, 0, 0), KERN_SUCCESS);
++        assert!(receiver(port).is_none());
++        assert_eq!(unsafe { mach_port_type(TASK_SELF, port, &mut bits) }, KERN_SUCCESS);
++        assert_eq!(bits, type_of(RIGHT_SEND));
++        assert_eq!(mach_port_deallocate(TASK_SELF, port), KERN_SUCCESS);
++    }
++
++    #[test]
++    fn fileport_makeport_and_makefd_round_trip_a_descriptor() {
++        let mut fds = [0; 2];
++        // SAFETY: room for two pipe descriptors.
++        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
++        let mut port = MACH_PORT_NULL;
++        // SAFETY: valid fd and writable out-parameter.
++        assert_eq!(unsafe { fileport_makeport(fds[0], &mut port) }, 0);
++        assert_ne!(port, MACH_PORT_NULL);
++
++        let unpacked = fileport_makefd(port);
++        assert!(unpacked >= 0);
++        // SAFETY: valid pipe endpoints.
++        unsafe {
++            assert_eq!(libc::write(fds[1], b"ok".as_ptr().cast(), 2), 2);
++            let mut buf = [0u8; 2];
++            assert_eq!(libc::read(unpacked, buf.as_mut_ptr().cast(), 2), 2);
++            assert_eq!(&buf, b"ok");
++            libc::close(unpacked);
++            libc::close(fds[0]);
++            libc::close(fds[1]);
++        }
++        assert_eq!(mach_port_deallocate(TASK_SELF, port), KERN_SUCCESS);
++        assert_eq!(fileport_makefd(port), -1);
++    }
+ }
 diff --git a/crates/darwin/src/mach/task.rs b/crates/darwin/src/mach/task.rs
 index 8c9745c6..66fff895 100644
 --- a/crates/darwin/src/mach/task.rs

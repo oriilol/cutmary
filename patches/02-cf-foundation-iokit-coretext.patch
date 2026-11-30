@@ -1,8 +1,48 @@
 diff --git a/crates/corefoundation/src/api.rs b/crates/corefoundation/src/api.rs
-index 7d2c5e9a..cf490a39 100644
+index 7d2c5e9a..59041823 100644
 --- a/crates/corefoundation/src/api.rs
 +++ b/crates/corefoundation/src/api.rs
-@@ -2293,6 +2293,197 @@ pub unsafe extern "C" fn CFStringConvertIANACharSetNameToEncoding(name: CFTypeRe
+@@ -1758,6 +1758,39 @@ pub unsafe extern "C" fn CFSetGetTypeID() -> CFTypeID {
+     crate::base::type_id_of(collections::set_class())
+ }
+ 
++pub unsafe extern "C" fn CFSetCreate(
++    _allocator: CFAllocatorRef,
++    values: *const CFTypeRef,
++    num_values: CFIndex,
++    call_backs: *const KeyCallBacks,
++) -> CFTypeRef {
++    // SAFETY: null or a live `CFSetCallBacks` (identical layout to `CFDictionaryKeyCallBacks`).
++    let policy = unsafe { Policy::from_key(call_backs) };
++    let slice = match values.is_null() || num_values <= 0 {
++        true => &[][..],
++        // SAFETY: the caller supplies `num_values` pointers.
++        false => unsafe { std::slice::from_raw_parts(values, num_values as usize) },
++    };
++    collections::new_set(slice, policy)
++}
++
++pub unsafe extern "C" fn CFSetCreateMutable(
++    _allocator: CFAllocatorRef,
++    _capacity: CFIndex,
++    call_backs: *const KeyCallBacks,
++) -> CFTypeRef {
++    // SAFETY: null or a live `CFSetCallBacks`.
++    let policy = unsafe { Policy::from_key(call_backs) };
++    collections::new_set(&[], policy)
++}
++
++pub unsafe extern "C" fn CFSetAddValue(set: CFTypeRef, value: CFTypeRef) {
++    // SAFETY: a set allocated by this runtime, or null.
++    if let Some(set) = unsafe { collections::set(set) } {
++        set.insert(value);
++    }
++}
++
+ pub unsafe extern "C" fn CFSetGetCount(set: CFTypeRef) -> CFIndex {
+     unsafe { collections::set(set) }.map_or(0, |set| set.len() as CFIndex)
+ }
+@@ -2293,6 +2326,197 @@ pub unsafe extern "C" fn CFStringConvertIANACharSetNameToEncoding(name: CFTypeRe
      encoding_for_charset_name(&name).unwrap_or(INVALID_ENCODING)
  }
  
@@ -200,7 +240,7 @@ index 7d2c5e9a..cf490a39 100644
  /// `Boolean CFArrayContainsValue(CFArrayRef, CFRange, const void *)`, with the
  /// range flattened.
  ///
-@@ -3364,6 +3555,35 @@ pub unsafe extern "C" fn CFRunLoopSourceIsValid(source: CFTypeRef) -> Boolean {
+@@ -3364,6 +3588,35 @@ pub unsafe extern "C" fn CFRunLoopSourceIsValid(source: CFTypeRef) -> Boolean {
      unsafe { borrow::<Source>(source) }.is_some_and(|s| s.is_valid()) as Boolean
  }
  
@@ -302,10 +342,20 @@ index 779f97a4..52cc9c12 100644
  }
  
 diff --git a/crates/corefoundation/src/lib.rs b/crates/corefoundation/src/lib.rs
-index 5613a609..9c0c4a0a 100644
+index 5613a609..361fb926 100644
 --- a/crates/corefoundation/src/lib.rs
 +++ b/crates/corefoundation/src/lib.rs
-@@ -185,6 +185,7 @@ exports::exports! {
+@@ -113,6 +113,9 @@ exports::exports! {
+         "CFArrayRemoveValueAtIndex" => api::CFArrayRemoveValueAtIndex,
+         "CFArrayRemoveAllValues" => api::CFArrayRemoveAllValues,
+         "CFSetGetTypeID" => api::CFSetGetTypeID,
++        "CFSetCreate" => api::CFSetCreate,
++        "CFSetCreateMutable" => api::CFSetCreateMutable,
++        "CFSetAddValue" => api::CFSetAddValue,
+         "CFSetApplyFunction" => api::CFSetApplyFunction,
+         "CFSetGetCount" => api::CFSetGetCount,
+         "CFSetGetValues" => api::CFSetGetValues,
+@@ -185,6 +188,7 @@ exports::exports! {
          "CFRunLoopSourceSignal" => api::CFRunLoopSourceSignal,
          "CFRunLoopSourceInvalidate" => api::CFRunLoopSourceInvalidate,
          "CFRunLoopSourceIsValid" => api::CFRunLoopSourceIsValid,
@@ -313,7 +363,7 @@ index 5613a609..9c0c4a0a 100644
          "CFRunLoopAddSource" => api::CFRunLoopAddSource,
          "CFRunLoopObserverCreate" => api::CFRunLoopObserverCreate,
          "CFRunLoopObserverInvalidate" => api::CFRunLoopObserverInvalidate,
-@@ -211,6 +212,22 @@ exports::exports! {
+@@ -211,6 +215,22 @@ exports::exports! {
          "CFStringGetSystemEncoding" => api::CFStringGetSystemEncoding,
          "CFStringConvertWindowsCodepageToEncoding" => api::CFStringConvertWindowsCodepageToEncoding,
          "CFStringConvertIANACharSetNameToEncoding" => api::CFStringConvertIANACharSetNameToEncoding,
@@ -488,10 +538,160 @@ index 295160ae..8366a4a7 100644
          "SCNetworkReachabilityCreateWithName" => SCNetworkReachabilityCreateWithName,
          "SCNetworkReachabilityCreateWithAddressPair" => SCNetworkReachabilityCreateWithAddressPair,
 diff --git a/crates/coretext/src/lib.rs b/crates/coretext/src/lib.rs
-index 6877de80..2473c748 100644
+index 6877de80..f2b552bb 100644
 --- a/crates/coretext/src/lib.rs
 +++ b/crates/coretext/src/lib.rs
-@@ -1112,6 +1112,33 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeR
+@@ -488,6 +488,149 @@ pub unsafe extern "C" fn CTFontCopyPostScriptName(font: CFTypeRef) -> CFTypeRef
+     copy_string_attribute(font, "CTFontNameAttribute")
+ }
+ 
++pub unsafe extern "C" fn CTFontCopyFullName(font: CFTypeRef) -> CFTypeRef {
++    copy_string_attribute(font, "CTFontNameAttribute")
++}
++
++/// `CFDictionaryRef CTFontCopyVariation(CTFontRef)`: variation coordinates
++/// attached to the font, or null for non-variable fonts.
++pub unsafe extern "C" fn CTFontCopyVariation(font: CFTypeRef) -> CFTypeRef {
++    let value = get(font, "NSCTFontVariationAttribute");
++    match value.is_null() {
++        true => std::ptr::null(),
++        // SAFETY: a live attribute dictionary.
++        false => unsafe { corefoundation::api::CFRetain(value) },
++    }
++}
++
++/// `CFArrayRef CTFontCopyAvailableTables(CTFontRef, CTFontTableOptions)`.
++///
++/// CoreText stores each 4-byte `CTFontTableTag` directly as a pointer-sized
++/// integer in a `CFArray` with null callbacks (not as `CFNumberRef`).
++pub unsafe extern "C" fn CTFontCopyAvailableTables(font: CFTypeRef, _options: u32) -> CFTypeRef {
++    let Some(face) = loaded(font) else {
++        return std::ptr::null();
++    };
++    let tags: Vec<CFTypeRef> = face
++        .face()
++        .raw_face()
++        .table_records
++        .into_iter()
++        .map(|record| record.tag.0 as usize as CFTypeRef)
++        .collect();
++    collections::new_array(&tags, Policy::NONE, false)
++}
++
++/// `CFCharacterSetRef CTFontCopyCharacterSet(CTFontRef)`: the Unicode code
++/// points covered by the face's `cmap` table.
++pub unsafe extern "C" fn CTFontCopyCharacterSet(font: CFTypeRef) -> CFTypeRef {
++    // SAFETY: returns a +1 owned `CFMutableCharacterSetRef`.
++    let set = unsafe { foundation::characterset::CFCharacterSetCreateMutable(std::ptr::null()) };
++    let Some(face) = loaded(font) else {
++        return set as CFTypeRef;
++    };
++    let Some(cmap) = face.face().tables().cmap else {
++        return set as CFTypeRef;
++    };
++    let mut cps = Vec::new();
++    for subtable in cmap.subtables {
++        if subtable.is_unicode() {
++            subtable.codepoints(|cp| cps.push(cp));
++        }
++    }
++    cps.sort_unstable();
++    cps.dedup();
++    // Coalesce contiguous code points into ranges so membership checks stay fast.
++    let mut i = 0;
++    while i < cps.len() {
++        let start = cps[i];
++        let mut end = start;
++        while i + 1 < cps.len() && cps[i + 1] == end.saturating_add(1) {
++            i += 1;
++            end = cps[i];
++        }
++        // SAFETY: valid code-point range on a mutable character set.
++        unsafe {
++            foundation::characterset::CFCharacterSetAddCharactersInRange(
++                set,
++                start as isize,
++                (end - start + 1) as isize,
++            );
++        }
++        i += 1;
++    }
++    set as CFTypeRef
++}
++
++/// `CTFontRef CTFontCreateForString(CTFontRef, CFStringRef, CFRange)`: a font
++/// able to render the characters in `range`, falling back across installed
++/// faces when `current_font` lacks a glyph.
++pub unsafe extern "C" fn CTFontCreateForString(
++    current_font: CFTypeRef,
++    text: CFTypeRef,
++    range: foundation::geometry::NSRange,
++) -> CFTypeRef {
++    if current_font.is_null() {
++        return std::ptr::null();
++    }
++    if text.is_null() || range.length == 0 {
++        return unsafe { corefoundation::api::CFRetain(current_font) };
++    }
++    // SAFETY: a live CFString.
++    let bytes = unsafe { foundation::string::bytes(text as _) };
++    let units: Vec<u16> = String::from_utf8_lossy(&bytes).encode_utf16().collect();
++    let start = range.location.min(units.len());
++    let end = start.saturating_add(range.length).min(units.len());
++    let first_char = char::decode_utf16(units[start..end].iter().copied())
++        .filter_map(Result::ok)
++        .next();
++    let Some(ch) = first_char else {
++        return unsafe { corefoundation::api::CFRetain(current_font) };
++    };
++    if loaded(current_font).is_some_and(|face| face.face().glyph_index(ch).is_some()) {
++        return unsafe { corefoundation::api::CFRetain(current_font) };
++    }
++    let size = font_size(current_font);
++    let size = if size > 0.0 { size } else { DEFAULT_SIZE };
++    for info in fonts::all_faces() {
++        if let Some(face) = fonts::load(&info.path, info.index)
++            && face.face().glyph_index(ch).is_some()
++        {
++            return face_attributes(&info, size);
++        }
++    }
++    unsafe { corefoundation::api::CFRetain(current_font) }
++}
++
++/// `CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef)`.
++///
++/// Represented directly as an immutable `CFArray` of `CTFontDescriptor`
++/// dictionaries so `CFRelease` and `CTFontCollectionCreateMatchingFontDescriptors`
++/// both work without extra wrapper types.
++pub unsafe extern "C" fn CTFontCollectionCreateFromAvailableFonts(
++    _options: CFTypeRef,
++) -> CFTypeRef {
++    let faces = fonts::all_faces();
++    let descriptors: Vec<CFTypeRef> = faces
++        .iter()
++        .map(|face| face_attributes(face, 0.0))
++        .collect();
++    let array = collections::new_array(&descriptors, type_policy(), false);
++    descriptors.into_iter().for_each(release);
++    array
++}
++
++/// `CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef)`.
++pub unsafe extern "C" fn CTFontCollectionCreateMatchingFontDescriptors(
++    collection: CFTypeRef,
++) -> CFTypeRef {
++    if collection.is_null() {
++        return std::ptr::null();
++    }
++    // SAFETY: `collection` is a retained `CFArray` of descriptors.
++    unsafe { corefoundation::api::CFRetain(collection) }
++}
++
+ pub unsafe extern "C" fn CTFontGetSymbolicTraits(font: CFTypeRef) -> u32 {
+     let traits = get(font, "CTFontTraitsAttribute");
+     get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32
+@@ -1112,6 +1255,33 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeR
      face_attributes(first, 0.0)
  }
  
@@ -525,15 +725,24 @@ index 6877de80..2473c748 100644
  exports::exports! {
      functions {
          "CTFontCreateUIFontForLanguage" => CTFontCreateUIFontForLanguage,
-@@ -1119,6 +1146,7 @@ exports::exports! {
+@@ -1119,8 +1289,16 @@ exports::exports! {
          "CTFontCopyFontDescriptor" => CTFontCopyFontDescriptor,
          "CTFontCopyGraphicsFont" => CTFontCopyGraphicsFont,
          "CTFontCopyName" => CTFontCopyName,
 +        "CTFontCopyLocalizedName" => CTFontCopyLocalizedName,
          "CTFontCopyFamilyName" => CTFontCopyFamilyName,
          "CTFontCopyPostScriptName" => CTFontCopyPostScriptName,
++        "CTFontCopyFullName" => CTFontCopyFullName,
++        "CTFontCopyVariation" => CTFontCopyVariation,
++        "CTFontCopyAvailableTables" => CTFontCopyAvailableTables,
++        "CTFontCopyCharacterSet" => CTFontCopyCharacterSet,
++        "CTFontCreateForString" => CTFontCreateForString,
++        "CTFontCollectionCreateFromAvailableFonts" => CTFontCollectionCreateFromAvailableFonts,
++        "CTFontCollectionCreateMatchingFontDescriptors" => CTFontCollectionCreateMatchingFontDescriptors,
          "CTFontGetSymbolicTraits" => CTFontGetSymbolicTraits,
-@@ -1148,6 +1176,7 @@ exports::exports! {
+         "CTFontGetUnitsPerEm" => CTFontGetUnitsPerEm,
+         "CTFontGetSize" => CTFontGetSize,
+@@ -1148,6 +1326,7 @@ exports::exports! {
          "CTFontManagerCopyAvailableFontFamilyNames" => CTFontManagerCopyAvailableFontFamilyNames,
          "CTFontManagerCreateFontDescriptorsFromURL" => CTFontManagerCreateFontDescriptorsFromURL,
          "CTFontManagerCreateFontDescriptorFromData" => CTFontManagerCreateFontDescriptorFromData,
@@ -541,6 +750,53 @@ index 6877de80..2473c748 100644
          "CTFontDescriptorCreateCopyWithAttributes" => CTFontDescriptorCreateCopyWithAttributes,
          "CTFontDescriptorCreateWithNameAndSize" => CTFontDescriptorCreateWithNameAndSize,
          "CTFontDescriptorCreateMatchingFontDescriptors" => CTFontDescriptorCreateMatchingFontDescriptors,
+@@ -1219,4 +1398,46 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn available_font_collection_and_tables_and_charset_return_valid_objects() {
++        let Some(font) = default_font(16.0) else {
++            return;
++        };
++        unsafe {
++            let collection = CTFontCollectionCreateFromAvailableFonts(std::ptr::null());
++            assert!(!collection.is_null());
++            let descs = CTFontCollectionCreateMatchingFontDescriptors(collection);
++            assert!(!descs.is_null());
++            assert!(corefoundation::api::CFArrayGetCount(descs) > 0);
++
++            let tables = CTFontCopyAvailableTables(font, 0);
++            assert!(!tables.is_null());
++            let ntables = corefoundation::api::CFArrayGetCount(tables);
++            assert!(ntables > 0);
++            let head_tag = u32::from_be_bytes(*b"head") as usize;
++            let has_head = (0..ntables).any(|i| {
++                corefoundation::api::CFArrayGetValueAtIndex(tables, i) as usize == head_tag
++            });
++            assert!(has_head, "available tables must include raw 'head' tag");
++
++            let charset = CTFontCopyCharacterSet(font);
++            assert!(!charset.is_null());
++            assert_eq!(
++                foundation::characterset::CFCharacterSetIsCharacterMember(charset as _, b'A' as u16),
++                1
++            );
++            let bmp = foundation::characterset::CFCharacterSetCreateBitmapRepresentation(
++                std::ptr::null(),
++                charset as _,
++            );
++            assert_eq!(corefoundation::api::CFDataGetLength(bmp), 8192);
++            let ptr = corefoundation::api::CFDataGetBytePtr(bmp);
++            assert_ne!(*ptr.add((b'A' as usize) >> 3) & (1 << (b'A' & 7)), 0);
++
++            for obj in [bmp, charset, tables, descs, collection, font] {
++                release(obj);
++            }
++        }
++    }
+ }
 diff --git a/crates/foundation/src/bundle.rs b/crates/foundation/src/bundle.rs
 index ef770d50..2a4bc5d8 100644
 --- a/crates/foundation/src/bundle.rs
@@ -861,8 +1117,79 @@ index ef770d50..2a4bc5d8 100644
              "bundleForClass:" => bundle_for_class, c"@24@0:8#16";
              "pathsForResourcesOfType:inDirectory:" => class_paths_for_resources_of_type, c"@32@0:8@16@24";
              "bundleWithPath:" => bundle_with_path, c"@24@0:8@16";
+diff --git a/crates/foundation/src/characterset.rs b/crates/foundation/src/characterset.rs
+index b6f43f35..ac791a47 100644
+--- a/crates/foundation/src/characterset.rs
++++ b/crates/foundation/src/characterset.rs
+@@ -264,6 +264,12 @@ unsafe extern "C" fn character_is_member(receiver: Id, _sel: Sel, unit: u16) ->
+     u8::from(char::from_u32(u32::from(unit)).is_some_and(|c| unsafe { contains_char(receiver, c) }))
+ }
+ 
++/// `-longCharacterIsMember:`, of one UTF-32 code point.
++unsafe extern "C" fn long_character_is_member(receiver: Id, _sel: Sel, code: u32) -> u8 {
++    // SAFETY: the receiver, a live set.
++    unsafe { CFCharacterSetIsLongCharacterMember(receiver, code) }
++}
++
+ unsafe extern "C" fn decimal_digit_character_set(_class: Id, _sel: Sel) -> Id {
+     standard(DECIMAL_DIGITS)
+ }
+@@ -304,6 +310,7 @@ pub(crate) fn install() {
+     methods!(class, {
+         "invertedSet" => inverted_set, c"@16@0:8";
+         "characterIsMember:" => character_is_member, c"c20@0:8S16";
++        "longCharacterIsMember:" => long_character_is_member, c"c20@0:8I16";
+     });
+ }
+ 
+@@ -390,6 +397,28 @@ pub unsafe extern "C" fn CFCharacterSetIsCharacterMember(set: Id, unit: u16) ->
+         .into()
+ }
+ 
++/// `CFDataRef CFCharacterSetCreateBitmapRepresentation(CFAllocatorRef, CFCharacterSetRef)`.
++///
++/// CoreFoundation encodes the Basic Multilingual Plane (U+0000..=U+FFFF) in the
++/// first 8192 bytes (`bit = code & 7`, `byte = code >> 3`).
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CFCharacterSetCreateBitmapRepresentation(
++    _allocator: *const std::ffi::c_void,
++    set: Id,
++) -> corefoundation::base::CFTypeRef {
++    let mut bitmap = vec![0u8; 8192];
++    if !set.is_null() {
++        for code in 0u32..=0xFFFF {
++            if let Some(c) = char::from_u32(code)
++                && unsafe { contains_char(set, c) }
++            {
++                bitmap[(code >> 3) as usize] |= 1u8 << (code & 7);
++            }
++        }
++    }
++    corefoundation::collections::new_data(bitmap)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -433,4 +462,16 @@ mod tests {
+             assert!(!contains(whitespace, b'\n'));
+         }
+     }
++
++    #[test]
++    fn long_character_is_member_dispatches_through_objc() {
++        crate::bootstrap();
++        let letters = standard(LETTERS);
++        let check: unsafe extern "C" fn(Id, Sel, u32) -> u8 =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe {
++            assert_eq!(check(letters, objc::sel::get("longCharacterIsMember:"), 'A' as u32), 1);
++            assert_eq!(check(letters, objc::sel::get("longCharacterIsMember:"), '7' as u32), 0);
++        }
++    }
+ }
 diff --git a/crates/foundation/src/collections.rs b/crates/foundation/src/collections.rs
-index c40a60fa..27e8495f 100644
+index c40a60fa..7ef6eaca 100644
 --- a/crates/foundation/src/collections.rs
 +++ b/crates/foundation/src/collections.rs
 @@ -772,6 +772,107 @@ unsafe extern "C" fn data_with_contents_of_file_options(
@@ -1079,7 +1406,470 @@ index c40a60fa..27e8495f 100644
  /// `-[NSArray writeToFile:atomically:]` and `-[NSDictionary ...]`: an XML
  /// property list, or NO for contents that are not property list types.
  unsafe extern "C" fn write_plist_to_file(receiver: Id, _sel: Sel, path: Id, atomically: u8) -> u8 {
-@@ -2143,6 +2343,92 @@ unsafe extern "C" fn data_init_with_base64_string(
+@@ -1279,11 +1479,18 @@ unsafe extern "C" fn index_of_object_identical_to(receiver: Id, _sel: Sel, objec
+         .unwrap_or(NOT_FOUND)
+ }
+ 
+-unsafe extern "C" fn new_array(_class: Id, _sel: Sel) -> Id {
++unsafe extern "C" fn new_array(class: Id, _sel: Sel) -> Id {
++    if !is_abstract_cluster_class(class, ARRAY_ABSTRACT_CLASSES) {
++        return unsafe { alloc_init_subclass(class) };
++    }
+     collections::new_array(&[], Policy::from_type_callbacks(), true) as Id
+ }
+ 
+-unsafe extern "C" fn array_fn(_class: Id, _sel: Sel) -> Id {
++unsafe extern "C" fn array_fn(class: Id, _sel: Sel) -> Id {
++    if !is_abstract_cluster_class(class, ARRAY_ABSTRACT_CLASSES) {
++        // SAFETY: `+array` returns an autoreleased instance of `class`.
++        return unsafe { api::CFAutorelease(alloc_init_subclass(class) as CFTypeRef) as Id };
++    }
+     // SAFETY: a fresh object.
+     unsafe {
+         api::CFAutorelease(collections::new_array(
+@@ -1294,7 +1501,13 @@ unsafe extern "C" fn array_fn(_class: Id, _sel: Sel) -> Id {
+     }
+ }
+ 
+-unsafe extern "C" fn array_with_capacity(_class: Id, _sel: Sel, _capacity: usize) -> Id {
++unsafe extern "C" fn array_with_capacity(class: Id, _sel: Sel, capacity: usize) -> Id {
++    if !is_abstract_cluster_class(class, ARRAY_ABSTRACT_CLASSES) {
++        // SAFETY: `+arrayWithCapacity:` returns an autoreleased instance of `class`.
++        return unsafe {
++            api::CFAutorelease(alloc_init_with_capacity_subclass(class, capacity) as CFTypeRef) as Id
++        };
++    }
+     // SAFETY: a fresh object.
+     unsafe {
+         api::CFAutorelease(collections::new_array(
+@@ -1371,26 +1584,105 @@ unsafe extern "C" fn array_with_object(class: Id, _sel: Sel, object: Id) -> Id {
+     }
+ }
+ 
+-unsafe extern "C" fn array_with_array(_class: Id, _sel: Sel, other: Id) -> Id {
+-    let values: Vec<CFTypeRef> = if other.is_null() {
+-        Vec::new()
+-    } else {
+-        // SAFETY: the argument is an array if it is one of ours.
+-        match unsafe { collections::array(other as CFTypeRef) } {
+-            Some(a) => a.values.clone(),
+-            None => objc::fail!("+[NSMutableArray arrayWithArray:]: the argument is not an array"),
+-        }
++/// Extract elements from a builtin CFArray/NSArray or any custom `NSArray`
++/// subclass responding to `-count` and `-objectAtIndex:`.
++unsafe fn array_elements_of(other: Id, caller: &str) -> Vec<CFTypeRef> {
++    if other.is_null() {
++        return Vec::new();
++    }
++    if let Some(a) = unsafe { collections::array(other as CFTypeRef) } {
++        return a.values.clone();
++    }
++    let Some(cls) = (unsafe { objc::object::class_of(other) }) else {
++        objc::fail!("{caller}: the argument is not an array");
+     };
++    if cls.method(objc::sel::get("count")).is_none()
++        || cls.method(objc::sel::get("objectAtIndex:")).is_none()
++    {
++        objc::fail!("{caller}: the argument is not an array");
++    }
++    let send_count: unsafe extern "C" fn(Id, Sel) -> usize =
++        unsafe { std::mem::transmute(objc::msg::entry()) };
++    let send_at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
++        unsafe { std::mem::transmute(objc::msg::entry()) };
++    let len = unsafe { send_count(other, objc::sel::get("count")) };
++    let sel_at = objc::sel::get("objectAtIndex:");
++    let mut values = Vec::with_capacity(len);
++    for i in 0..len {
++        let item = unsafe { send_at(other, sel_at, i) };
++        if !item.is_null() {
++            values.push(item as CFTypeRef);
++        }
++    }
++    values
++}
++
++/// Optionally copy each item via `-copy` when `copy_items` is true.
++unsafe fn maybe_copy_items(values: Vec<CFTypeRef>, copy_items: bool) -> (Vec<CFTypeRef>, bool) {
++    if !copy_items {
++        return (values, false);
++    }
++    let send_copy: unsafe extern "C" fn(Id, Sel) -> Id =
++        unsafe { std::mem::transmute(objc::msg::entry()) };
++    let copy_sel = objc::sel::get("copy");
++    let copied = values
++        .into_iter()
++        .map(|v| {
++            let item = v as Id;
++            if item.is_null() {
++                v
++            } else {
++                unsafe { send_copy(item, copy_sel) as CFTypeRef }
++            }
++        })
++        .collect();
++    (copied, true)
++}
++
++unsafe extern "C" fn array_with_array(class: Id, _sel: Sel, other: Id) -> Id {
++    let values = unsafe { array_elements_of(other, "+[NSArray arrayWithArray:]") };
+     // SAFETY: a fresh object holding live ones.
+     unsafe {
+         api::CFAutorelease(collections::new_array(
+             &values,
+             Policy::from_type_callbacks(),
+-            true,
++            mutable_receiver(class, c"NSMutableArray"),
+         )) as Id
+     }
+ }
+ 
++/// `-initWithArray:`.
++unsafe extern "C" fn array_init_with_array(receiver: Id, sel: Sel, other: Id) -> Id {
++    let class = class_of_placeholder(receiver);
++    objc::arc::release(receiver);
++    // SAFETY: forwarded; the answer is autoreleased and the caller owns an init.
++    objc::arc::retain(unsafe { array_with_array(class, sel, other) })
++}
++
++/// `-initWithArray:copyItems:`.
++unsafe extern "C" fn array_init_with_array_copy_items(
++    receiver: Id,
++    _sel: Sel,
++    other: Id,
++    copy_items: u8,
++) -> Id {
++    let class = class_of_placeholder(receiver);
++    objc::arc::release(receiver);
++    let values = unsafe { array_elements_of(other, "-[NSArray initWithArray:copyItems:]") };
++    let (items, release_items) = unsafe { maybe_copy_items(values, copy_items != 0) };
++    let out = collections::new_array(
++        &items,
++        Policy::from_type_callbacks(),
++        mutable_receiver(class, c"NSMutableArray"),
++    ) as Id;
++    if release_items {
++        for item in items {
++            objc::arc::release(item as Id);
++        }
++    }
++    out
++}
++
+ /// `+arrayWithObjects:count:`, which is the counted spelling
+ /// `objc::dispatch` rewrites the nil-terminated variadic into.
+ unsafe extern "C" fn array_with_objects_count(
+@@ -1477,9 +1769,40 @@ fn entries_of(other: Id, what: &str) -> Option<Vec<(CFTypeRef, CFTypeRef)>> {
+         return None;
+     }
+     // SAFETY: a dictionary if it is one of ours.
+-    match unsafe { collections::dictionary(other as CFTypeRef) } {
+-        Some(d) => Some(d.entries().to_vec()),
+-        None => objc::fail!("{what}: the argument is not a dictionary"),
++    if let Some(d) = unsafe { collections::dictionary(other as CFTypeRef) } {
++        return Some(d.entries().to_vec());
++    }
++    // A guest subclass of `NSDictionary` (for example `LynxThreadSafeDictionary`)
++    // is not backed by `__NSCFDictionary`'s `Body`, so read it through the
++    // Cocoa class-cluster primitive methods `-keyEnumerator` and `-objectForKey:`.
++    let is_dictionary = objc::class::lookup(c"NSDictionary")
++        .is_some_and(|dict_cls| unsafe { corefoundation::base::is_kind_of(other as CFTypeRef, dict_cls) });
++    if !is_dictionary {
++        objc::fail!("{what}: the argument is not a dictionary");
++    }
++    // SAFETY: `other` is an `NSDictionary` subclass instance.
++    unsafe {
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
++        let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id =
++            std::mem::transmute(objc::msg::entry());
++        let enumerator = send0(other, objc::sel::get("keyEnumerator"));
++        if enumerator.is_null() {
++            return Some(Vec::new());
++        }
++        let next_sel = objc::sel::get("nextObject");
++        let object_for_key_sel = objc::sel::get("objectForKey:");
++        let mut pairs = Vec::new();
++        loop {
++            let key = send0(enumerator, next_sel);
++            if key.is_null() {
++                break;
++            }
++            let value = send1(other, object_for_key_sel, key);
++            if !value.is_null() {
++                pairs.push((key as CFTypeRef, value as CFTypeRef));
++            }
++        }
++        Some(pairs)
+     }
+ }
+ 
+@@ -1569,6 +1892,64 @@ unsafe extern "C" fn dictionary_init_with_dictionary(receiver: Id, sel: Sel, oth
+     objc::arc::retain(unsafe { dictionary_with_dictionary(class, sel, other) })
+ }
+ 
++/// `-initWithDictionary:copyItems:`.
++unsafe extern "C" fn dictionary_init_with_dictionary_copy_items(
++    receiver: Id,
++    sel: Sel,
++    other: Id,
++    copy_items: u8,
++) -> Id {
++    if copy_items == 0 {
++        return unsafe { dictionary_init_with_dictionary(receiver, sel, other) };
++    }
++    let class = class_of_placeholder(receiver);
++    objc::arc::release(receiver);
++    let Some(entries) = entries_of(other, "-[NSDictionary initWithDictionary:copyItems:]") else {
++        return collections::new_dictionary(
++            &[],
++            Policy::from_key_callbacks(),
++            Policy::from_type_callbacks(),
++            mutable_receiver(class, c"NSMutableDictionary"),
++        ) as Id;
++    };
++    let send_copy: unsafe extern "C" fn(Id, Sel) -> Id =
++        unsafe { std::mem::transmute(objc::msg::entry()) };
++    let copy_sel = objc::sel::get("copy");
++    let copied: Vec<(CFTypeRef, CFTypeRef)> = entries
++        .into_iter()
++        .map(|(k, v)| {
++            let v_copy = if v.is_null() {
++                v
++            } else {
++                unsafe { send_copy(v as Id, copy_sel) as CFTypeRef }
++            };
++            (k, v_copy)
++        })
++        .collect();
++    let out = collections::new_dictionary(
++        &copied,
++        Policy::from_key_callbacks(),
++        Policy::from_type_callbacks(),
++        mutable_receiver(class, c"NSMutableDictionary"),
++    ) as Id;
++    for (_, v) in copied {
++        objc::arc::release(v as Id);
++    }
++    out
++}
++
++/// `-initWithObjects:forKeys:`.
++unsafe extern "C" fn dictionary_init_with_objects_for_keys(
++    receiver: Id,
++    sel: Sel,
++    objects: Id,
++    keys: Id,
++) -> Id {
++    let class = class_of_placeholder(receiver);
++    objc::arc::release(receiver);
++    objc::arc::retain(unsafe { dictionary_with_objects_for_keys(class, sel, objects, keys) })
++}
++
+ /// `+dictionaryWithObjects:forKeys:`, the two-array spelling.
+ unsafe extern "C" fn dictionary_with_objects_for_keys(
+     class: Id,
+@@ -1785,26 +2166,95 @@ unsafe extern "C" fn dictionary_mutable_copy_with_zone(
+     unsafe { dictionary_mutable_copy(receiver, sel) }
+ }
+ 
+-/// `-init` on `NSMutableArray`, `NSMutableDictionary` and `NSMutableSet`,
+-/// which are class clusters.
++const ARRAY_ABSTRACT_CLASSES: &[&std::ffi::CStr] = &[c"NSArray", c"NSMutableArray"];
++const DICTIONARY_ABSTRACT_CLASSES: &[&std::ffi::CStr] = &[c"NSDictionary", c"NSMutableDictionary"];
++const SET_ABSTRACT_CLASSES: &[&std::ffi::CStr] = &[c"NSSet", c"NSMutableSet"];
++const DATA_ABSTRACT_CLASSES: &[&std::ffi::CStr] = &[c"NSData", c"NSMutableData"];
++
++/// Whether `class` is one of the abstract cluster root classes rather than a
++/// concrete subclass (such as `LynxThreadSafeDictionary : NSMutableDictionary`).
++fn is_abstract_cluster_class(class: Id, abstract_names: &[&std::ffi::CStr]) -> bool {
++    if class.is_null() {
++        return true;
++    }
++    // SAFETY: the receiver of a class method is a class this runtime knows.
++    let Some(class) = (unsafe { objc::class::from_ptr(class as *const objc::class::Class) }) else {
++        return false;
++    };
++    // SAFETY: a realized class names itself with a live C string.
++    let name = unsafe { std::ffi::CStr::from_ptr(class.name()) };
++    abstract_names.contains(&name)
++}
++
++/// Whether `receiver` is a bare placeholder instance allocated directly from
++/// one of `abstract_names`, rather than an already-concrete `__NSCF*` object
++/// or a guest subclass instance.
++fn is_abstract_cluster_instance(receiver: Id, abstract_names: &[&std::ffi::CStr]) -> bool {
++    if receiver.is_null() {
++        return false;
++    }
++    // SAFETY: a live object.
++    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
++        return false;
++    };
++    // SAFETY: a realized class names itself with a live C string.
++    let name = unsafe { std::ffi::CStr::from_ptr(class.name()) };
++    abstract_names.contains(&name)
++}
++
++/// `[[class alloc] init]` for a concrete subclass of a Foundation class cluster.
++///
++/// # Safety
++///
++/// `class` must be a live Objective-C class.
++unsafe fn alloc_init_subclass(class: Id) -> Id {
++    let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++        unsafe { std::mem::transmute(objc::msg::entry()) };
++    let allocated = unsafe { send0(class, objc::sel::get("alloc")) };
++    if allocated.is_null() {
++        return std::ptr::null_mut();
++    }
++    unsafe { send0(allocated, objc::sel::get("init")) }
++}
++
++/// `[[class alloc] initWithCapacity:capacity]` for a concrete subclass of a
++/// mutable Foundation class cluster.
++///
++/// # Safety
++///
++/// `class` must be a live Objective-C class.
++unsafe fn alloc_init_with_capacity_subclass(class: Id, capacity: usize) -> Id {
++    let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++        unsafe { std::mem::transmute(objc::msg::entry()) };
++    let send1_usize: unsafe extern "C" fn(Id, Sel, usize) -> Id =
++        unsafe { std::mem::transmute(objc::msg::entry()) };
++    let allocated = unsafe { send0(class, objc::sel::get("alloc")) };
++    if allocated.is_null() {
++        return std::ptr::null_mut();
++    }
++    unsafe { send1_usize(allocated, objc::sel::get("initWithCapacity:"), capacity) }
++}
++
++/// `-init` on `NSMutableArray`, `NSMutableDictionary`, `NSMutableSet` and
++/// `NSData`, which are class clusters.
+ ///
+-/// `+alloc` on one of those answers an instance of the abstract class itself -
+-/// an isa and nothing else - because that is all an abstract class has room
+-/// for. Every read and every write goes through the contents a concrete
+-/// `__NSCF*` object carries, so a placeholder handed back from `-init` answers
+-/// empty to every question and swallows every write, silently: nothing here is
+-/// wrong enough to fail on, and the program carries on with a collection that
+-/// never fills. Apple's clusters substitute here too, which is why `-init` is
+-/// documented there as returning "an object other than the receiver".
++/// `+alloc` on one of those abstract classes answers a bare placeholder
++/// instance of the abstract class itself, which `-init` replaces with a
++/// concrete `__NSCF*` object. A concrete subclass (either `__NSCF*` or a guest
++/// subclass such as `LynxThreadSafeDictionary : NSMutableDictionary` calling
++/// `[super init]`) already owns its own instance layout and must be returned
++/// unchanged.
+ ///
+ /// # Safety
+ ///
+ /// `receiver` is null or an instance of the class this was installed on, and
+ /// `concrete` answers a fresh object with one reference.
+-unsafe fn cluster_init(receiver: Id, known: bool, concrete: impl FnOnce() -> CFTypeRef) -> Id {
+-    if receiver.is_null() || known {
+-        // Already concrete: `-init` on one of those is the identity, and
+-        // replacing it would throw away contents the caller just made.
++unsafe fn cluster_init(
++    receiver: Id,
++    abstract_names: &[&std::ffi::CStr],
++    concrete: impl FnOnce() -> CFTypeRef,
++) -> Id {
++    if receiver.is_null() || !is_abstract_cluster_instance(receiver, abstract_names) {
+         return receiver;
+     }
+     let object = concrete() as Id;
+@@ -1815,11 +2265,9 @@ unsafe fn cluster_init(receiver: Id, known: bool, concrete: impl FnOnce() -> CFT
+ }
+ 
+ unsafe extern "C" fn init_mutable_array(receiver: Id, _sel: Sel) -> Id {
+-    // SAFETY: an object of this class.
+-    let known = unsafe { collections::array(receiver as CFTypeRef) }.is_some();
+-    // SAFETY: as above, with a fresh empty array.
++    // SAFETY: an object of this class, with a fresh empty array for placeholders.
+     unsafe {
+-        cluster_init(receiver, known, || {
++        cluster_init(receiver, ARRAY_ABSTRACT_CLASSES, || {
+             collections::new_array(&[], Policy::from_type_callbacks(), true)
+         })
+     }
+@@ -1835,11 +2283,9 @@ unsafe extern "C" fn init_mutable_array_with_capacity(
+ }
+ 
+ unsafe extern "C" fn init_mutable_dictionary(receiver: Id, _sel: Sel) -> Id {
+-    // SAFETY: an object of this class.
+-    let known = unsafe { collections::dictionary(receiver as CFTypeRef) }.is_some();
+-    // SAFETY: as above, with a fresh empty dictionary.
++    // SAFETY: an object of this class, with a fresh empty dictionary for placeholders.
+     unsafe {
+-        cluster_init(receiver, known, || {
++        cluster_init(receiver, DICTIONARY_ABSTRACT_CLASSES, || {
+             collections::new_dictionary(
+                 &[],
+                 Policy::from_key_callbacks(),
+@@ -1858,7 +2304,10 @@ unsafe extern "C" fn init_mutable_dictionary_with_capacity(
+     unsafe { init_mutable_dictionary(receiver, sel) }
+ }
+ 
+-unsafe extern "C" fn new_dictionary(_class: Id, _sel: Sel) -> Id {
++unsafe extern "C" fn new_dictionary(class: Id, _sel: Sel) -> Id {
++    if !is_abstract_cluster_class(class, DICTIONARY_ABSTRACT_CLASSES) {
++        return unsafe { alloc_init_subclass(class) };
++    }
+     collections::new_dictionary(
+         &[],
+         Policy::from_key_callbacks(),
+@@ -1867,22 +2316,36 @@ unsafe extern "C" fn new_dictionary(_class: Id, _sel: Sel) -> Id {
+     ) as Id
+ }
+ 
+-unsafe extern "C" fn dictionary(_class: Id, _sel: Sel) -> Id {
++unsafe extern "C" fn dictionary(class: Id, _sel: Sel) -> Id {
++    if !is_abstract_cluster_class(class, DICTIONARY_ABSTRACT_CLASSES) {
++        // SAFETY: `+dictionary` returns an autoreleased instance of `class`.
++        return unsafe { api::CFAutorelease(alloc_init_subclass(class) as CFTypeRef) as Id };
++    }
+     // SAFETY: a fresh object.
+-    unsafe { api::CFAutorelease(new_dictionary(_class, _sel) as CFTypeRef) as Id }
++    unsafe { api::CFAutorelease(new_dictionary(class, _sel) as CFTypeRef) as Id }
+ }
+ 
+ /// `+[NSDictionary dictionary]`: an empty dictionary that stays empty.
+-unsafe extern "C" fn empty_dictionary(_class: Id, _sel: Sel) -> Id {
++unsafe extern "C" fn empty_dictionary(class: Id, _sel: Sel) -> Id {
++    if !is_abstract_cluster_class(class, DICTIONARY_ABSTRACT_CLASSES) {
++        // SAFETY: `+dictionary` on a subclass returns an autoreleased instance of it.
++        return unsafe { api::CFAutorelease(alloc_init_subclass(class) as CFTypeRef) as Id };
++    }
+     let policy = corefoundation::callbacks::Policy::from_type_callbacks();
+     let dictionary = collections::new_dictionary(&[], policy, policy, false);
+     // SAFETY: a fresh object.
+     unsafe { api::CFAutorelease(dictionary) as Id }
+ }
+ 
+-unsafe extern "C" fn dictionary_with_capacity(_class: Id, _sel: Sel, _capacity: usize) -> Id {
++unsafe extern "C" fn dictionary_with_capacity(class: Id, _sel: Sel, capacity: usize) -> Id {
++    if !is_abstract_cluster_class(class, DICTIONARY_ABSTRACT_CLASSES) {
++        // SAFETY: `+dictionaryWithCapacity:` returns an autoreleased instance of `class`.
++        return unsafe {
++            api::CFAutorelease(alloc_init_with_capacity_subclass(class, capacity) as CFTypeRef) as Id
++        };
++    }
+     // SAFETY: a fresh object.
+-    unsafe { api::CFAutorelease(new_dictionary(_class, _sel) as CFTypeRef) as Id }
++    unsafe { api::CFAutorelease(new_dictionary(class, _sel) as CFTypeRef) as Id }
+ }
+ 
+ /// `+dictionaryWithObject:forKey:`, the one-pair spelling.
+@@ -2031,7 +2494,8 @@ fn autoreleased_data(bytes: Vec<u8>) -> Id {
+ }
+ 
+ unsafe extern "C" fn data_init(receiver: Id, _sel: Sel) -> Id {
+-    replace_receiver(receiver, Vec::new())
++    // SAFETY: replace bare `NSData`/`NSMutableData` placeholders, keep subclasses.
++    unsafe { cluster_init(receiver, DATA_ABSTRACT_CLASSES, || collections::new_data(Vec::new())) }
+ }
+ 
+ unsafe extern "C" fn data_init_with_data(receiver: Id, _sel: Sel, other: Id) -> Id {
+@@ -2143,6 +2607,92 @@ unsafe extern "C" fn data_init_with_base64_string(
      }
  }
  
@@ -1172,7 +1962,107 @@ index c40a60fa..27e8495f 100644
  unsafe extern "C" fn data_init_with_capacity(receiver: Id, _sel: Sel, capacity: usize) -> Id {
      replace_receiver(receiver, Vec::with_capacity(capacity.min(1 << 24)))
  }
-@@ -3099,18 +3385,36 @@ pub(crate) fn install() {
+@@ -2574,12 +3124,22 @@ unsafe extern "C" fn set_with_object(_class: Id, _sel: Sel, object: Id) -> Id {
+     unsafe { api::CFAutorelease(collections::new_set(values, Policy::from_type_callbacks())) as Id }
+ }
+ 
+-unsafe extern "C" fn empty_set(_class: Id, _sel: Sel) -> Id {
++unsafe extern "C" fn empty_set(class: Id, _sel: Sel) -> Id {
++    if !is_abstract_cluster_class(class, SET_ABSTRACT_CLASSES) {
++        // SAFETY: `+set` on a subclass returns an autoreleased instance of it.
++        return unsafe { api::CFAutorelease(alloc_init_subclass(class) as CFTypeRef) as Id };
++    }
+     // SAFETY: a fresh object.
+     unsafe { api::CFAutorelease(collections::new_set(&[], Policy::from_type_callbacks())) as Id }
+ }
+ 
+-unsafe extern "C" fn set_with_capacity(_class: Id, _sel: Sel, _capacity: usize) -> Id {
++unsafe extern "C" fn set_with_capacity(class: Id, _sel: Sel, capacity: usize) -> Id {
++    if !is_abstract_cluster_class(class, SET_ABSTRACT_CLASSES) {
++        // SAFETY: `+setWithCapacity:` returns an autoreleased instance of `class`.
++        return unsafe {
++            api::CFAutorelease(alloc_init_with_capacity_subclass(class, capacity) as CFTypeRef) as Id
++        };
++    }
+     // SAFETY: a fresh object.
+     unsafe { api::CFAutorelease(collections::new_set(&[], Policy::from_type_callbacks())) as Id }
+ }
+@@ -2590,11 +3150,9 @@ unsafe extern "C" fn init_mutable_set_with_capacity(
+     _sel: Sel,
+     _capacity: usize,
+ ) -> Id {
+-    // SAFETY: an object of this class.
+-    let known = unsafe { collections::set(receiver as CFTypeRef) }.is_some();
+-    // SAFETY: as above, with a fresh empty set.
++    // SAFETY: an object of this class, with a fresh empty set for placeholders.
+     unsafe {
+-        cluster_init(receiver, known, || {
++        cluster_init(receiver, SET_ABSTRACT_CLASSES, || {
+             collections::new_set(&[], Policy::from_type_callbacks())
+         })
+     }
+@@ -2647,6 +3205,26 @@ unsafe extern "C" fn set_init_with_collection(receiver: Id, sel: Sel, other: Id)
+     }
+ }
+ 
++/// `-initWithSet:copyItems:`.
++unsafe extern "C" fn set_init_with_set_copy_items(
++    receiver: Id,
++    sel: Sel,
++    other: Id,
++    copy_items: u8,
++) -> Id {
++    let values = unsafe { members_of(other) };
++    let (items, release_items) = unsafe { maybe_copy_items(values, copy_items != 0) };
++    let out = unsafe {
++        set_init_with_objects_count(receiver, sel, items.as_ptr() as *const Id, items.len())
++    };
++    if release_items {
++        for item in items {
++            objc::arc::release(item as Id);
++        }
++    }
++    out
++}
++
+ unsafe extern "C" fn set_with_collection(class: Id, sel: Sel, other: Id) -> Id {
+     // SAFETY: a set or an array.
+     let values = unsafe { members_of(other) };
+@@ -2915,6 +3493,7 @@ pub(crate) fn install() {
+         "initWithObjects:count:" => set_init_with_objects_count, c"@32@0:8^@16Q24";
+         "initWithArray:" => set_init_with_collection, c"@24@0:8@16";
+         "initWithSet:" => set_init_with_collection, c"@24@0:8@16";
++        "initWithSet:copyItems:" => set_init_with_set_copy_items, c"@28@0:8@16c24";
+         "objectEnumerator" => set_object_enumerator, c"@16@0:8";
+         "member:" => set_member, c"@24@0:8@16";
+         "setByAddingObject:" => set_by_adding_object, c"@24@0:8@16";
+@@ -2992,12 +3571,15 @@ pub(crate) fn install() {
+     class_methods!(array, {
+         "array" => array_fn, c"@16@0:8";
+         "arrayWithObject:" => array_with_object, c"@24@0:8@16";
++        "arrayWithArray:" => array_with_array, c"@24@0:8@16";
+         "arrayWithObjects:count:" => array_with_objects_count, c"@32@0:8^@16Q24";
+         "arrayWithContentsOfFile:" => array_with_contents_of_file, c"@24@0:8@16";
+         "arrayWithContentsOfURL:" => array_with_contents_of_url, c"@24@0:8@16";
+         "arrayWithContentsOfURL:error:" => array_with_contents_of_url_error, c"@32@0:8@16^@24";
+     });
+     methods!(array, {
++        "initWithArray:" => array_init_with_array, c"@24@0:8@16";
++        "initWithArray:copyItems:" => array_init_with_array_copy_items, c"@28@0:8@16c24";
+         "initWithObjects:count:" => array_init_with_objects_count, c"@32@0:8^@16Q24";
+         "initWithContentsOfFile:" => array_init_with_contents_of_file, c"@24@0:8@16";
+         "initWithContentsOfURL:" => array_init_with_contents_of_url, c"@24@0:8@16";
+@@ -3064,7 +3646,9 @@ pub(crate) fn install() {
+     });
+     methods!(dictionary_class, {
+         "initWithObjects:forKeys:count:" => dictionary_init_with_objects_for_keys_count, c"@40@0:8^@16^@24Q32";
++        "initWithObjects:forKeys:" => dictionary_init_with_objects_for_keys, c"@32@0:8@16@24";
+         "initWithDictionary:" => dictionary_init_with_dictionary, c"@24@0:8@16";
++        "initWithDictionary:copyItems:" => dictionary_init_with_dictionary_copy_items, c"@28@0:8@16c24";
+         "initWithContentsOfFile:" => dictionary_init_with_contents_of_file, c"@24@0:8@16";
+         "initWithContentsOfURL:" => dictionary_init_with_contents_of_url, c"@24@0:8@16";
+         "initWithContentsOfURL:error:" => dictionary_init_with_contents_of_url_error, c"@32@0:8@16^@24";
+@@ -3099,18 +3683,36 @@ pub(crate) fn install() {
          "dataWithBytesNoCopy:length:freeWhenDone:"
              => data_with_bytes_no_copy_free, c"@36@0:8^v16Q24c32";
          "dataWithContentsOfFile:" => data_with_contents_of_file, c"@24@0:8@16";
@@ -1209,6 +2099,382 @@ index c40a60fa..27e8495f 100644
          "copy" => data_copy, c"@16@0:8";
          "copyWithZone:" => data_copy_with_zone, c"@24@0:8^v16";
          "mutableCopy" => data_copy, c"@16@0:8";
+@@ -3366,4 +3968,203 @@ mod tests {
+             objc::arc::release(object);
+         }
+     }
++
++    #[test]
++    fn mutable_dictionary_subclass_super_init_keeps_receiver_and_ivars_intact() {
++        crate::bootstrap();
++        #[repr(C)]
++        struct CustomDict {
++            isa: *const objc::class::Class,
++            backing: Id,
++            extra: usize,
++        }
++        let mutable_dict =
++            objc::class::lookup(c"NSMutableDictionary").expect("NSMutableDictionary");
++        let sub = objc::class::lookup(c"TestCustomMutableDictInit").unwrap_or_else(|| {
++            corefoundation::base::register(
++                c"TestCustomMutableDictInit",
++                Some(mutable_dict),
++                std::mem::size_of::<CustomDict>(),
++                false,
++            )
++        });
++
++        // 1. A placeholder allocated directly on `NSMutableDictionary` is replaced
++        //    with a concrete `__NSCFDictionary`.
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let placeholder = unsafe { send0(objc::class::ptr(mutable_dict) as Id, objc::sel::get("alloc")) };
++        let concrete = unsafe { init_mutable_dictionary(placeholder, objc::sel::get("init")) };
++        assert!(!concrete.is_null());
++        assert!(unsafe { collections::dictionary(concrete as CFTypeRef) }.is_some());
++        objc::arc::release(concrete);
++
++        // 2. A guest subclass calling `[super init]` keeps its own receiver,
++        //    class, and ivar layout intact.
++        let instance = unsafe { send0(objc::class::ptr(sub) as Id, objc::sel::get("alloc")) };
++        assert!(!instance.is_null());
++        let after_super = unsafe { init_mutable_dictionary(instance, objc::sel::get("init")) };
++        assert_eq!(after_super, instance);
++        assert_eq!(
++            unsafe { objc::object::class_of(after_super) }.map(objc::class::ptr),
++            Some(objc::class::ptr(sub))
++        );
++        unsafe {
++            let custom = after_super as *mut CustomDict;
++            (*custom).backing = std::ptr::null_mut();
++            (*custom).extra = 0x1234_5678;
++            assert_eq!((*custom).extra, 0x1234_5678);
++        }
++        objc::arc::release(after_super);
++    }
++
++    #[test]
++    fn mutable_dictionary_subclass_factory_methods_instantiate_the_subclass() {
++        crate::bootstrap();
++        let mutable_dict =
++            objc::class::lookup(c"NSMutableDictionary").expect("NSMutableDictionary");
++        let sub = objc::class::lookup(c"TestCustomMutableDictFactory").unwrap_or_else(|| {
++            corefoundation::base::register(
++                c"TestCustomMutableDictFactory",
++                Some(mutable_dict),
++                std::mem::size_of::<*const objc::class::Class>() * 3,
++                false,
++            )
++        });
++        let sub_id = objc::class::ptr(sub) as Id;
++        let pool = objc::arc::pool_push();
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send1_usize: unsafe extern "C" fn(Id, Sel, usize) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let via_new = unsafe { send0(sub_id, objc::sel::get("new")) };
++        let via_dict = unsafe { send0(sub_id, objc::sel::get("dictionary")) };
++        let via_cap = unsafe { send1_usize(sub_id, objc::sel::get("dictionaryWithCapacity:"), 8) };
++        for obj in [via_new, via_dict, via_cap] {
++            assert!(!obj.is_null());
++            assert_eq!(
++                unsafe { objc::object::class_of(obj) }.map(objc::class::ptr),
++                Some(objc::class::ptr(sub))
++            );
++        }
++        objc::arc::release(via_new);
++        objc::arc::pool_pop(pool);
++    }
++
++    #[test]
++    fn entries_of_reads_custom_dictionary_subclass_via_key_enumerator() {
++        crate::bootstrap();
++        #[repr(C)]
++        struct ProxyDict {
++            isa: *const objc::class::Class,
++            inner: Id,
++        }
++        unsafe extern "C" fn proxy_key_enumerator(receiver: Id, _sel: Sel) -> Id {
++            let inner = unsafe { (*(receiver as *const ProxyDict)).inner };
++            let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++                unsafe { std::mem::transmute(objc::msg::entry()) };
++            unsafe { send0(inner, objc::sel::get("keyEnumerator")) }
++        }
++        unsafe extern "C" fn proxy_object_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
++            let inner = unsafe { (*(receiver as *const ProxyDict)).inner };
++            let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id =
++                unsafe { std::mem::transmute(objc::msg::entry()) };
++            unsafe { send1(inner, objc::sel::get("objectForKey:"), key) }
++        }
++        let mutable_dict =
++            objc::class::lookup(c"NSMutableDictionary").expect("NSMutableDictionary");
++        let sub = objc::class::lookup(c"TestProxyCustomDict").unwrap_or_else(|| {
++            let cls = corefoundation::base::register(
++                c"TestProxyCustomDict",
++                Some(mutable_dict),
++                std::mem::size_of::<ProxyDict>(),
++                false,
++            );
++            methods!(cls, {
++                "keyEnumerator" => proxy_key_enumerator, c"@16@0:8";
++                "objectForKey:" => proxy_object_for_key, c"@24@0:8@16";
++            });
++            cls
++        });
++
++        let pool = objc::arc::pool_push();
++        let key = crate::string::from_str("bridge");
++        let val = crate::string::from_str("ok");
++        let inner = collections::new_dictionary(
++            &[(key as CFTypeRef, val as CFTypeRef)],
++            Policy::from_key_callbacks(),
++            Policy::from_type_callbacks(),
++            true,
++        ) as Id;
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let proxy = unsafe { send0(objc::class::ptr(sub) as Id, objc::sel::get("alloc")) };
++        let proxy = unsafe { send0(proxy, objc::sel::get("init")) };
++        unsafe { (*(proxy as *mut ProxyDict)).inner = inner };
++
++        let dict_cls = objc::class::lookup(c"NSDictionary").expect("NSDictionary");
++        let copied = unsafe {
++            dictionary_with_dictionary(
++                objc::class::ptr(dict_cls) as Id,
++                objc::sel::get("dictionaryWithDictionary:"),
++                proxy,
++            )
++        };
++        assert_eq!(unsafe { dictionary_count(copied, objc::sel::get("count")) }, 1);
++        assert_eq!(
++            unsafe { object_for_key(copied, objc::sel::get("objectForKey:"), key) },
++            val
++        );
++
++        objc::arc::release(proxy);
++        objc::arc::release(inner);
++        objc::arc::release(key);
++        objc::arc::release(val);
++        objc::arc::pool_pop(pool);
++    }
++
++    #[test]
++    fn array_dictionary_and_set_init_with_collection_preserve_mutability_and_items() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let a = crate::string::from_str("alpha");
++        let b = crate::string::from_str("beta");
++        let src = collections::new_array(
++            &[a as CFTypeRef, b as CFTypeRef],
++            Policy::from_type_callbacks(),
++            false,
++        ) as Id;
++
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_void1: unsafe extern "C" fn(Id, Sel, Id) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_copy_items: unsafe extern "C" fn(Id, Sel, Id, u8) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++
++        let mut_array_cls = objc::class::ptr(objc::class::lookup(c"NSMutableArray").unwrap()) as Id;
++        let alloced = unsafe { send0(mut_array_cls, objc::sel::get("alloc")) };
++        let mut_copy = unsafe { send1(alloced, objc::sel::get("initWithArray:"), src) };
++        assert_eq!(unsafe { count(mut_copy, objc::sel::get("count")) }, 2);
++        // Must actually be mutable so -addObject: succeeds.
++        unsafe { send_void1(mut_copy, objc::sel::get("addObject:"), a) };
++        assert_eq!(unsafe { count(mut_copy, objc::sel::get("count")) }, 3);
++
++        let arr_cls = objc::class::ptr(objc::class::lookup(c"NSArray").unwrap()) as Id;
++        let alloced2 = unsafe { send0(arr_cls, objc::sel::get("alloc")) };
++        let immut_copy = unsafe {
++            send_copy_items(alloced2, objc::sel::get("initWithArray:copyItems:"), src, 1)
++        };
++        assert_eq!(unsafe { count(immut_copy, objc::sel::get("count")) }, 2);
++        assert!(!unsafe { collections::array(immut_copy as CFTypeRef) }.unwrap().mutable);
++
++        objc::arc::release(mut_copy);
++        objc::arc::release(immut_copy);
++        objc::arc::release(src);
++        objc::arc::release(a);
++        objc::arc::release(b);
++        objc::arc::pool_pop(pool);
++    }
+ }
+diff --git a/crates/foundation/src/error.rs b/crates/foundation/src/error.rs
+index e5664bbc..6450ec0d 100644
+--- a/crates/foundation/src/error.rs
++++ b/crates/foundation/src/error.rs
+@@ -124,12 +124,12 @@ unsafe fn string_text(object: Id) -> Option<String> {
+         .map(|s| String::from_utf16_lossy(&s.utf16()))
+ }
+ 
+-/// An error from a guest's domain, code and dictionary, at +1.
++/// Build `Contents` from a guest's domain, code and dictionary.
+ ///
+ /// # Safety
+ ///
+ /// `domain` is a string or nil, and `info` a dictionary or nil.
+-unsafe fn from_parts(domain: Id, code: i64, info: Id) -> Id {
++unsafe fn build_contents(domain: Id, code: i64, info: Id) -> Contents {
+     let domain = unsafe { string_text(domain) }.unwrap_or_default();
+     let described = (!info.is_null())
+         .then(|| {
+@@ -144,23 +144,42 @@ unsafe fn from_parts(domain: Id, code: i64, info: Id) -> Id {
+     let description = described.unwrap_or_else(|| {
+         format!("The operation couldn\u{2019}t be completed. ({domain} error {code}.)")
+     });
+-    made(Contents {
++    Contents {
+         domain,
+         code,
+         description,
+         user_info: objc::arc::retain(info),
+-    })
++    }
+ }
+ 
+ unsafe extern "C" fn error_with_domain(
+-    _class: Id,
++    class: Id,
+     _sel: Sel,
+     domain: Id,
+     code: i64,
+     info: Id,
+ ) -> Id {
+-    // SAFETY: the caller's string and dictionary.
+-    objc::arc::autorelease(unsafe { from_parts(domain, code, info) })
++    // SAFETY: dispatch `alloc` + `initWithDomain:code:userInfo:` on `class`
++    // so subclasses such as `LynxError` keep their class and ivar storage.
++    let allocated = unsafe {
++        let alloc: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
++        alloc(class, objc::sel::get("alloc"))
++    };
++    if allocated.is_null() {
++        return std::ptr::null_mut();
++    }
++    let initialized = unsafe {
++        let init: unsafe extern "C" fn(Id, Sel, Id, i64, Id) -> Id =
++            std::mem::transmute(objc::msg::entry());
++        init(
++            allocated,
++            objc::sel::get("initWithDomain:code:userInfo:"),
++            domain,
++            code,
++            info,
++        )
++    };
++    objc::arc::autorelease(initialized)
+ }
+ 
+ unsafe extern "C" fn init_with_domain(
+@@ -170,9 +189,26 @@ unsafe extern "C" fn init_with_domain(
+     code: i64,
+     info: Id,
+ ) -> Id {
+-    objc::arc::release(receiver);
+-    // SAFETY: as above.
+-    unsafe { from_parts(domain, code, info) }
++    if receiver.is_null() {
++        return std::ptr::null_mut();
++    }
++    let built = unsafe { build_contents(domain, code, info) };
++    // SAFETY: `receiver` is an `NSError` or subclass thereof, whose prefix is
++    // `Body` (`isa` + `contents`). Initializing in place preserves subclass
++    // class identity and trailing ivars.
++    unsafe {
++        let body = receiver as *mut Body;
++        if !(*body).contents.is_null() {
++            objc::arc::release((*(*body).contents).user_info);
++            drop(Box::from_raw((*body).contents));
++        }
++        (*body).contents = Box::into_raw(Box::new(built));
++    }
++    receiver
++}
++
++unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut std::ffi::c_void) -> Id {
++    objc::arc::retain(receiver)
+ }
+ 
+ /// # Safety
+@@ -371,9 +407,74 @@ pub(crate) fn install() {
+         "localizedRecoverySuggestion" => localized_recovery_suggestion, c"@16@0:8";
+         "localizedRecoveryOptions" => localized_recovery_options, c"@16@0:8";
+         "dealloc" => dealloc, c"v16@0:8";
++        "copyWithZone:" => copy_with_zone, c"@24@0:8^{_NSZone=}16";
+         "initWithDomain:code:userInfo:" => init_with_domain, c"@40@0:8@16q24@32";
+     });
+     crate::define::class_methods!(class, {
+         "errorWithDomain:code:userInfo:" => error_with_domain, c"@40@0:8@16q24@32";
+     });
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn nserror_subclass_preserves_class_and_ivars_through_init_with_domain() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let super_cls = objc::class::lookup(c"NSError").expect("NSError");
++        let sub_name = c"RosemaryTestErrorSubclass";
++        let sub_cls = objc::class::lookup(sub_name).unwrap_or_else(|| {
++            let pair = objc::class::allocate_pair(Some(super_cls), sub_name, 0)
++                .expect("allocate subclass");
++            assert!(pair.add_ivar(c"_extraTag", 8, 3, c"q"));
++            assert!(pair.add_ivar(c"_extraObj", 8, 3, c"@"));
++            objc::class::register_pair(pair);
++            pair
++        });
++        let tag_off = sub_cls.ivar(c"_extraTag").expect("ivar").offset();
++        let obj_off = sub_cls.ivar(c"_extraObj").expect("ivar").offset();
++        assert!(tag_off >= size_of::<Body>() as isize);
++        assert!(obj_off >= size_of::<Body>() as isize);
++
++        let domain = crate::string::from_str("com.test.lynx");
++        let err = unsafe {
++            let alloc: unsafe extern "C" fn(Id, Sel) -> Id =
++                std::mem::transmute(objc::msg::entry());
++            let raw = alloc(objc::class::ptr(sub_cls) as Id, objc::sel::get("alloc"));
++            let init: unsafe extern "C" fn(Id, Sel, Id, i64, Id) -> Id =
++                std::mem::transmute(objc::msg::entry());
++            let inited = init(
++                raw,
++                objc::sel::get("initWithDomain:code:userInfo:"),
++                domain,
++                -42,
++                std::ptr::null_mut(),
++            );
++            assert_eq!(inited, raw, "initWithDomain must initialize subclass in place");
++            assert_eq!(
++                objc::object::class_of(inited).map(|c| c as *const Class),
++                Some(sub_cls as *const Class)
++            );
++            // Trailing ivars start zeroed and hold values without corrupting heap.
++            let tag_ptr = (inited as *mut u8).offset(tag_off) as *mut i64;
++            let obj_ptr = (inited as *mut u8).offset(obj_off) as *mut Id;
++            assert_eq!(*tag_ptr, 0);
++            assert!((*obj_ptr).is_null());
++            *tag_ptr = 12345;
++            let payload = crate::string::from_str("payload");
++            objc::api::objc_storeStrong(obj_ptr, payload);
++            objc::arc::release(payload);
++            assert_eq!(*tag_ptr, 12345);
++            let code_fn: unsafe extern "C" fn(Id, Sel) -> i64 =
++                std::mem::transmute(objc::msg::entry());
++            assert_eq!(code_fn(inited, objc::sel::get("code")), -42);
++            objc::api::objc_storeStrong(obj_ptr, std::ptr::null_mut());
++            inited
++        };
++        objc::arc::release(err);
++        objc::arc::release(domain);
++        objc::arc::pool_pop(pool);
++    }
++}
 diff --git a/crates/foundation/src/filehandle.rs b/crates/foundation/src/filehandle.rs
 index 21db4abf..be996ed7 100644
 --- a/crates/foundation/src/filehandle.rs
@@ -1464,11 +2730,1436 @@ index 21db4abf..be996ed7 100644
 +        let _ = std::fs::remove_dir_all(&dir);
 +    }
  }
+diff --git a/crates/foundation/src/invocation.rs b/crates/foundation/src/invocation.rs
+new file mode 100644
+index 00000000..7517a74d
+--- /dev/null
++++ b/crates/foundation/src/invocation.rs
+@@ -0,0 +1,1402 @@
++//! `NSInvocation` and Objective-C `-forwardInvocation:` message forwarding.
++//!
++//! Wires `objc::msg::set_forward_handler` so an unrecognized selector falls
++//! through `-methodSignatureForSelector:` -> `NSInvocation` ->
++//! `-forwardInvocation:`, marshaling arguments and return values across the
++//! System V x86-64 ABI (integers, pointers, objects, blocks, floats/doubles,
++//! register-passed structs up to 16 bytes, stack-spilled arguments, and
++//! `_stret` memory returns).
++
++use std::ffi::{CStr, CString, c_char, c_void};
++
++use objc::object::Id;
++use objc::sel::Sel;
++
++use crate::define::{class_methods, methods};
++use crate::signature;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Eightbyte {
++    None,
++    Int,
++    Sse,
++}
++
++impl Eightbyte {
++    fn merge(self, other: Self) -> Self {
++        match (self, other) {
++            (Self::Int, _) | (_, Self::Int) => Self::Int,
++            (Self::Sse, _) | (_, Self::Sse) => Self::Sse,
++            (Self::None, Self::None) => Self::None,
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum AbiClass {
++    Void,
++    Registers(Vec<Eightbyte>),
++    Memory,
++}
++
++#[derive(Clone, Debug)]
++struct TypeLayout {
++    size: usize,
++    align: usize,
++    abi: AbiClass,
++    is_object: bool,
++    is_block: bool,
++    is_cstring: bool,
++}
++
++fn strip_qualifiers(bytes: &[u8]) -> &[u8] {
++    let q = bytes.iter().take_while(|b| b"rnNoORVA".contains(b)).count();
++    &bytes[q..]
++}
++
++fn skip_field_name(bytes: &[u8]) -> &[u8] {
++    if bytes.first() == Some(&b'"') {
++        if let Some(end) = bytes[1..].iter().position(|b| *b == b'"') {
++            return &bytes[end + 2..];
++        }
++    }
++    bytes
++}
++
++/// Collect leaf `(byte_offset, eightbyte_class)` pairs for an aggregate so its
++/// 8-byte slots can be classified per the System V AMD64 ABI.
++fn collect_aggregate_eightbytes(
++    bytes: &[u8],
++    base_offset: usize,
++    slots: &mut [Eightbyte; 2],
++) -> bool {
++    let bytes = strip_qualifiers(bytes);
++    let Some(&first) = bytes.first() else {
++        return false;
++    };
++    let mark = |slots: &mut [Eightbyte; 2], offset: usize, size: usize, kind: Eightbyte| {
++        if size == 0 {
++            return;
++        }
++        let start_eb = offset / 8;
++        let end_eb = (offset + size - 1) / 8;
++        for eb in start_eb..=end_eb {
++            if eb < slots.len() {
++                slots[eb] = slots[eb].merge(kind);
++            }
++        }
++    };
++    match first {
++        b'v' => true,
++        b'c' | b'C' | b'B' => {
++            mark(slots, base_offset, 1, Eightbyte::Int);
++            true
++        }
++        b's' | b'S' => {
++            mark(slots, base_offset, 2, Eightbyte::Int);
++            true
++        }
++        b'i' | b'I' => {
++            mark(slots, base_offset, 4, Eightbyte::Int);
++            true
++        }
++        b'l' | b'L' | b'q' | b'Q' | b'#' | b':' | b'^' | b'*' | b'@' | b'?' => {
++            mark(slots, base_offset, 8, Eightbyte::Int);
++            true
++        }
++        b'f' => {
++            mark(slots, base_offset, 4, Eightbyte::Sse);
++            true
++        }
++        b'd' => {
++            mark(slots, base_offset, 8, Eightbyte::Sse);
++            true
++        }
++        b'D' => false,
++        b'{' => {
++            let inner = &bytes[1..bytes.len().saturating_sub(1)];
++            let Some(eq) = inner.iter().position(|b| *b == b'=') else {
++                return true;
++            };
++            let mut rest = &inner[eq + 1..];
++            let mut offset = 0usize;
++            while !rest.is_empty() {
++                rest = skip_field_name(rest);
++                if rest.is_empty() {
++                    break;
++                }
++                let Some(len) = signature::type_length(rest) else {
++                    return false;
++                };
++                let field = &rest[..len];
++                let Some(fsize) = signature::size_of_type(field) else {
++                    return false;
++                };
++                let Some(falign) = signature::alignment_of_type(field) else {
++                    return false;
++                };
++                offset = offset.next_multiple_of(falign);
++                if !collect_aggregate_eightbytes(field, base_offset + offset, slots) {
++                    return false;
++                }
++                offset += fsize;
++                rest = &rest[len..];
++            }
++            true
++        }
++        b'(' => {
++            let inner = &bytes[1..bytes.len().saturating_sub(1)];
++            let Some(eq) = inner.iter().position(|b| *b == b'=') else {
++                return true;
++            };
++            let mut rest = &inner[eq + 1..];
++            while !rest.is_empty() {
++                rest = skip_field_name(rest);
++                if rest.is_empty() {
++                    break;
++                }
++                let Some(len) = signature::type_length(rest) else {
++                    return false;
++                };
++                let field = &rest[..len];
++                if !collect_aggregate_eightbytes(field, base_offset, slots) {
++                    return false;
++                }
++                rest = &rest[len..];
++            }
++            true
++        }
++        b'[' => {
++            let inner = &bytes[1..bytes.len().saturating_sub(1)];
++            let digits = inner.iter().take_while(|b| b.is_ascii_digit()).count();
++            let Ok(count) = std::str::from_utf8(&inner[..digits])
++                .unwrap_or("")
++                .parse::<usize>()
++            else {
++                return false;
++            };
++            let elem = &inner[digits..];
++            let Some(esize) = signature::size_of_type(elem) else {
++                return false;
++            };
++            for i in 0..count {
++                if !collect_aggregate_eightbytes(elem, base_offset + i * esize, slots) {
++                    return false;
++                }
++            }
++            true
++        }
++        _ => false,
++    }
++}
++
++fn classify_type(raw: &[u8]) -> TypeLayout {
++    let bytes = strip_qualifiers(raw);
++    let Some(&first) = bytes.first() else {
++        return TypeLayout {
++            size: 0,
++            align: 1,
++            abi: AbiClass::Void,
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        };
++    };
++    match first {
++        b'v' => TypeLayout {
++            size: 0,
++            align: 1,
++            abi: AbiClass::Void,
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++        b'c' | b'C' | b'B' => TypeLayout {
++            size: 1,
++            align: 1,
++            abi: AbiClass::Registers(vec![Eightbyte::Int]),
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++        b's' | b'S' => TypeLayout {
++            size: 2,
++            align: 2,
++            abi: AbiClass::Registers(vec![Eightbyte::Int]),
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++        b'i' | b'I' => TypeLayout {
++            size: 4,
++            align: 4,
++            abi: AbiClass::Registers(vec![Eightbyte::Int]),
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++        b'l' | b'L' | b'q' | b'Q' | b'#' | b':' | b'^' | b'?' => TypeLayout {
++            size: 8,
++            align: 8,
++            abi: AbiClass::Registers(vec![Eightbyte::Int]),
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++        b'*' => TypeLayout {
++            size: 8,
++            align: 8,
++            abi: AbiClass::Registers(vec![Eightbyte::Int]),
++            is_object: false,
++            is_block: false,
++            is_cstring: true,
++        },
++        b'@' => {
++            let is_block = bytes.get(1) == Some(&b'?');
++            TypeLayout {
++                size: 8,
++                align: 8,
++                abi: AbiClass::Registers(vec![Eightbyte::Int]),
++                is_object: !is_block,
++                is_block,
++                is_cstring: false,
++            }
++        }
++        b'f' => TypeLayout {
++            size: 4,
++            align: 4,
++            abi: AbiClass::Registers(vec![Eightbyte::Sse]),
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++        b'd' => TypeLayout {
++            size: 8,
++            align: 8,
++            abi: AbiClass::Registers(vec![Eightbyte::Sse]),
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++        b'D' => TypeLayout {
++            size: 16,
++            align: 16,
++            abi: AbiClass::Memory,
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++        b'{' | b'(' | b'[' => {
++            let size = signature::size_of_type(bytes).unwrap_or(0);
++            let align = signature::alignment_of_type(bytes).unwrap_or(1);
++            let abi = if size == 0 {
++                AbiClass::Void
++            } else if size > 16 {
++                AbiClass::Memory
++            } else {
++                let mut slots = [Eightbyte::None; 2];
++                if !collect_aggregate_eightbytes(bytes, 0, &mut slots) {
++                    AbiClass::Memory
++                } else {
++                    let count = size.div_ceil(8).min(2);
++                    let mut ebs = Vec::with_capacity(count);
++                    for &slot in &slots[..count] {
++                        if slot != Eightbyte::None {
++                            ebs.push(slot);
++                        }
++                    }
++                    if ebs.is_empty() {
++                        AbiClass::Void
++                    } else {
++                        AbiClass::Registers(ebs)
++                    }
++                }
++            };
++            TypeLayout {
++                size,
++                align,
++                abi,
++                is_object: false,
++                is_block: false,
++                is_cstring: false,
++            }
++        }
++        _ => TypeLayout {
++            size: 8,
++            align: 8,
++            abi: AbiClass::Registers(vec![Eightbyte::Int]),
++            is_object: false,
++            is_block: false,
++            is_cstring: false,
++        },
++    }
++}
++
++enum RetainedSlot {
++    Object(Id),
++    Block(Id),
++    #[allow(dead_code)]
++    CString(CString),
++}
++
++impl Drop for RetainedSlot {
++    fn drop(&mut self) {
++        match *self {
++            Self::Object(id) => {
++                if !id.is_null() {
++                    objc::arc::release(id);
++                }
++            }
++            Self::Block(block) => {
++                if !block.is_null() {
++                    objc::block::release(block);
++                }
++            }
++            Self::CString(_) => {}
++        }
++    }
++}
++
++#[repr(C)]
++struct Invocation {
++    isa: *const c_void,
++    state: *mut InvocationState,
++}
++
++struct InvocationState {
++    signature: Id,
++    ret_type: TypeLayout,
++    arg_types: Vec<TypeLayout>,
++    args: Vec<Vec<u8>>,
++    ret_buf: Vec<u8>,
++    arguments_retained: bool,
++    retained_args: Vec<Option<RetainedSlot>>,
++    retained_ret: Option<RetainedSlot>,
++}
++
++fn invocation_class() -> &'static objc::class::Class {
++    corefoundation::base::register(
++        c"NSInvocation",
++        None,
++        std::mem::size_of::<Invocation>(),
++        false,
++    )
++}
++
++fn state_mut(receiver: Id) -> &'static mut InvocationState {
++    // SAFETY: installed only on `NSInvocation`, whose `state` lives until `-dealloc`.
++    unsafe { &mut *(*(receiver as *mut Invocation)).state }
++}
++
++fn state_ref(receiver: Id) -> &'static InvocationState {
++    // SAFETY: as `state_mut`.
++    unsafe { &*(*(receiver as *const Invocation)).state }
++}
++
++fn read_word(buf: &[u8]) -> u64 {
++    let mut tmp = [0u8; 8];
++    let n = buf.len().min(8);
++    tmp[..n].copy_from_slice(&buf[..n]);
++    u64::from_le_bytes(tmp)
++}
++
++fn write_word(buf: &mut [u8], value: u64) {
++    let bytes = value.to_le_bytes();
++    let n = buf.len().min(8);
++    buf[..n].copy_from_slice(&bytes[..n]);
++}
++
++/// Retain an argument or return slot according to its Objective-C type.
++/// Returns the new `RetainedSlot` and updates `buf` if a block/cstring moved.
++fn retain_slot(layout: &TypeLayout, buf: &mut [u8]) -> Option<RetainedSlot> {
++    if layout.is_object {
++        let id = read_word(buf) as Id;
++        if !id.is_null() {
++            objc::arc::retain(id);
++            return Some(RetainedSlot::Object(id));
++        }
++    } else if layout.is_block {
++        let block = read_word(buf) as Id;
++        if !block.is_null() {
++            let copied = objc::block::copy(block);
++            write_word(buf, copied as usize as u64);
++            return Some(RetainedSlot::Block(copied));
++        }
++    } else if layout.is_cstring {
++        let ptr = read_word(buf) as *const c_char;
++        if !ptr.is_null() {
++            // SAFETY: `*` argument holds a NUL-terminated C string.
++            let owned = CString::from(unsafe { CStr::from_ptr(ptr) });
++            write_word(buf, owned.as_ptr() as usize as u64);
++            return Some(RetainedSlot::CString(owned));
++        }
++    }
++    None
++}
++
++fn new_invocation_retained(sig: Id) -> Id {
++    let Some(types) = signature::types_of(sig) else {
++        return std::ptr::null_mut();
++    };
++    if types.is_empty() {
++        return std::ptr::null_mut();
++    }
++    objc::arc::retain(sig);
++    let ret_type = classify_type(&types[0]);
++    let arg_types: Vec<TypeLayout> = types[1..].iter().map(|t| classify_type(t)).collect();
++    let args: Vec<Vec<u8>> = arg_types.iter().map(|l| vec![0u8; l.size]).collect();
++    let retained_args: Vec<Option<RetainedSlot>> = (0..arg_types.len()).map(|_| None).collect();
++    let ret_buf = vec![0u8; ret_type.size];
++    let state = InvocationState {
++        signature: sig,
++        ret_type,
++        arg_types,
++        args,
++        ret_buf,
++        arguments_retained: false,
++        retained_args,
++        retained_ret: None,
++    };
++    // SAFETY: `Invocation` begins with `isa` and matches the registered size.
++    let inv = unsafe { corefoundation::base::allocate::<Invocation>(invocation_class()) };
++    // SAFETY: freshly allocated instance.
++    unsafe { (*inv).state = Box::into_raw(Box::new(state)) };
++    inv as Id
++}
++
++unsafe extern "C" fn invocation_with_signature(_class: Id, _sel: Sel, sig: Id) -> Id {
++    let inv = new_invocation_retained(sig);
++    if inv.is_null() {
++        return std::ptr::null_mut();
++    }
++    objc::arc::autorelease(inv)
++}
++
++unsafe extern "C" fn method_signature(receiver: Id, _sel: Sel) -> Id {
++    state_ref(receiver).signature
++}
++
++unsafe extern "C" fn target(receiver: Id, _sel: Sel) -> Id {
++    let state = state_ref(receiver);
++    match state.args.first() {
++        Some(buf) if buf.len() >= 8 => read_word(buf) as Id,
++        _ => std::ptr::null_mut(),
++    }
++}
++
++unsafe extern "C" fn set_target(receiver: Id, _sel: Sel, value: Id) {
++    let state = state_mut(receiver);
++    let Some(buf) = state.args.first_mut() else {
++        return;
++    };
++    if buf.len() < 8 {
++        return;
++    }
++    write_word(buf, value as usize as u64);
++    if state.arguments_retained {
++        let new_retained = retain_slot(&state.arg_types[0], buf);
++        state.retained_args[0] = new_retained;
++    }
++}
++
++unsafe extern "C" fn selector(receiver: Id, _sel: Sel) -> Sel {
++    let state = state_ref(receiver);
++    match state.args.get(1) {
++        Some(buf) if buf.len() >= 8 => read_word(buf) as Sel,
++        _ => std::ptr::null(),
++    }
++}
++
++unsafe extern "C" fn set_selector(receiver: Id, _sel: Sel, value: Sel) {
++    let state = state_mut(receiver);
++    let Some(buf) = state.args.get_mut(1) else {
++        return;
++    };
++    if buf.len() >= 8 {
++        write_word(buf, value as usize as u64);
++    }
++}
++
++unsafe extern "C" fn get_argument_at_index(
++    receiver: Id,
++    _sel: Sel,
++    buffer: *mut c_void,
++    index: isize,
++) {
++    let state = state_ref(receiver);
++    if index < 0 || (index as usize) >= state.args.len() {
++        objc::fail!(
++            "-[NSInvocation getArgument:atIndex:]: index {index} out of bounds for {} arguments",
++            state.args.len()
++        );
++    }
++    let buf = &state.args[index as usize];
++    if !buffer.is_null() && !buf.is_empty() {
++        // SAFETY: caller provides a buffer large enough for the argument type.
++        unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), buffer as *mut u8, buf.len()) };
++    }
++}
++
++unsafe extern "C" fn set_argument_at_index(
++    receiver: Id,
++    _sel: Sel,
++    buffer: *const c_void,
++    index: isize,
++) {
++    let state = state_mut(receiver);
++    if index < 0 || (index as usize) >= state.args.len() {
++        objc::fail!(
++            "-[NSInvocation setArgument:atIndex:]: index {index} out of bounds for {} arguments",
++            state.args.len()
++        );
++    }
++    let idx = index as usize;
++    let buf = &mut state.args[idx];
++    if buffer.is_null() {
++        buf.fill(0);
++    } else if !buf.is_empty() {
++        // SAFETY: caller provides a buffer holding the argument value.
++        unsafe { std::ptr::copy_nonoverlapping(buffer as *const u8, buf.as_mut_ptr(), buf.len()) };
++    }
++    if state.arguments_retained {
++        let new_retained = retain_slot(&state.arg_types[idx], buf);
++        state.retained_args[idx] = new_retained;
++    }
++}
++
++unsafe extern "C" fn get_return_value(receiver: Id, _sel: Sel, ret_loc: *mut c_void) {
++    let state = state_ref(receiver);
++    if !ret_loc.is_null() && !state.ret_buf.is_empty() {
++        // SAFETY: caller provides a buffer large enough for the return type.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                state.ret_buf.as_ptr(),
++                ret_loc as *mut u8,
++                state.ret_buf.len(),
++            )
++        };
++    }
++}
++
++unsafe extern "C" fn set_return_value(receiver: Id, _sel: Sel, ret_loc: *const c_void) {
++    let state = state_mut(receiver);
++    if ret_loc.is_null() {
++        state.ret_buf.fill(0);
++    } else if !state.ret_buf.is_empty() {
++        // SAFETY: caller provides a buffer holding the return value.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                ret_loc as *const u8,
++                state.ret_buf.as_mut_ptr(),
++                state.ret_buf.len(),
++            )
++        };
++    }
++    if state.arguments_retained {
++        let new_retained = retain_slot(&state.ret_type, &mut state.ret_buf);
++        state.retained_ret = new_retained;
++    }
++}
++
++unsafe extern "C" fn retain_arguments(receiver: Id, _sel: Sel) {
++    let state = state_mut(receiver);
++    if state.arguments_retained {
++        return;
++    }
++    state.arguments_retained = true;
++    for i in 0..state.args.len() {
++        state.retained_args[i] = retain_slot(&state.arg_types[i], &mut state.args[i]);
++    }
++    state.retained_ret = retain_slot(&state.ret_type, &mut state.ret_buf);
++}
++
++unsafe extern "C" fn arguments_retained(receiver: Id, _sel: Sel) -> bool {
++    state_ref(receiver).arguments_retained
++}
++
++#[cfg(target_arch = "x86_64")]
++unsafe extern "C" fn invoke(receiver: Id, _sel: Sel) {
++    let state = state_mut(receiver);
++    let target = match state.args.first() {
++        Some(buf) if buf.len() >= 8 => read_word(buf) as Id,
++        _ => std::ptr::null_mut(),
++    };
++    if target.is_null() {
++        state.ret_buf.fill(0);
++        if state.arguments_retained {
++            state.retained_ret = None;
++        }
++        return;
++    }
++
++    let is_stret = state.ret_type.abi == AbiClass::Memory;
++    let mut call = objc::msg::InvokeCall {
++        func: if is_stret {
++            objc::msg::entry_stret()
++        } else {
++            objc::msg::entry()
++        },
++        gpr: [0; 6],
++        stack_ptr: std::ptr::null(),
++        stack_count: 0,
++        _pad: 0,
++        xmm: [[0; 2]; 8],
++        ret_rax: 0,
++        ret_rdx: 0,
++        ret_xmm0: [0; 2],
++        ret_xmm1: [0; 2],
++    };
++
++    let mut gpr_idx = 0usize;
++    if is_stret {
++        call.gpr[0] = state.ret_buf.as_mut_ptr() as usize as u64;
++        gpr_idx = 1;
++    }
++    let mut xmm_idx = 0usize;
++    let mut stack_slots: Vec<u64> = Vec::new();
++
++    for (layout, buf) in state.arg_types.iter().zip(state.args.iter()) {
++        match &layout.abi {
++            AbiClass::Void => {}
++            AbiClass::Registers(ebs) => {
++                let need_gpr = ebs.iter().filter(|e| **e == Eightbyte::Int).count();
++                let need_xmm = ebs.iter().filter(|e| **e == Eightbyte::Sse).count();
++                if gpr_idx + need_gpr <= 6 && xmm_idx + need_xmm <= 8 {
++                    for (eb_i, eb) in ebs.iter().enumerate() {
++                        let start = eb_i * 8;
++                        let end = layout.size.min(start + 8);
++                        let word = if start < end {
++                            read_word(&buf[start..end])
++                        } else {
++                            0
++                        };
++                        match eb {
++                            Eightbyte::Int => {
++                                call.gpr[gpr_idx] = word;
++                                gpr_idx += 1;
++                            }
++                            Eightbyte::Sse => {
++                                call.xmm[xmm_idx][0] = word;
++                                xmm_idx += 1;
++                            }
++                            Eightbyte::None => {}
++                        }
++                    }
++                } else {
++                    push_stack_arg(&mut stack_slots, layout.align, buf);
++                }
++            }
++            AbiClass::Memory => {
++                push_stack_arg(&mut stack_slots, layout.align, buf);
++            }
++        }
++    }
++
++    if !stack_slots.is_empty() {
++        call.stack_ptr = stack_slots.as_ptr();
++        call.stack_count = stack_slots.len();
++    }
++
++    // SAFETY: `call` is packed according to the signature's System V x86-64 ABI.
++    unsafe { objc::msg::invoke(&mut call) };
++
++    if !is_stret {
++        match &state.ret_type.abi {
++            AbiClass::Void | AbiClass::Memory => {}
++            AbiClass::Registers(ebs) => {
++                let mut int_i = 0usize;
++                let mut sse_i = 0usize;
++                for (eb_i, eb) in ebs.iter().enumerate() {
++                    let word = match eb {
++                        Eightbyte::Int => {
++                            let w = if int_i == 0 {
++                                call.ret_rax
++                            } else {
++                                call.ret_rdx
++                            };
++                            int_i += 1;
++                            w
++                        }
++                        Eightbyte::Sse => {
++                            let w = if sse_i == 0 {
++                                call.ret_xmm0[0]
++                            } else {
++                                call.ret_xmm1[0]
++                            };
++                            sse_i += 1;
++                            w
++                        }
++                        Eightbyte::None => 0,
++                    };
++                    let start = eb_i * 8;
++                    let end = state.ret_type.size.min(start + 8);
++                    if start < end {
++                        write_word(&mut state.ret_buf[start..end], word);
++                    }
++                }
++            }
++        }
++    }
++
++    if state.arguments_retained {
++        let new_retained = retain_slot(&state.ret_type, &mut state.ret_buf);
++        state.retained_ret = new_retained;
++    }
++}
++
++#[cfg(not(target_arch = "x86_64"))]
++unsafe extern "C" fn invoke(_receiver: Id, _sel: Sel) {
++    objc::fail!("-[NSInvocation invoke] is not yet implemented on this architecture");
++}
++
++fn push_stack_arg(stack_slots: &mut Vec<u64>, align: usize, buf: &[u8]) {
++    let slot_align = (align.max(8)) / 8;
++    while !stack_slots.len().is_multiple_of(slot_align) {
++        stack_slots.push(0);
++    }
++    let slots = buf.len().div_ceil(8);
++    for i in 0..slots {
++        let start = i * 8;
++        let end = buf.len().min(start + 8);
++        stack_slots.push(read_word(&buf[start..end]));
++    }
++}
++
++unsafe extern "C" fn invoke_with_target(receiver: Id, sel: Sel, target: Id) {
++    // SAFETY: `receiver` is an `NSInvocation`.
++    unsafe {
++        set_target(receiver, sel, target);
++        invoke(receiver, sel);
++    }
++}
++
++unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
++    // SAFETY: allocated once in `new_invocation_retained`, freed once here.
++    let state = unsafe { Box::from_raw((*(receiver as *mut Invocation)).state) };
++    let sig = state.signature;
++    drop(state);
++    objc::arc::release(sig);
++    objc::arc::finalize(receiver);
++}
++
++#[cfg(target_arch = "x86_64")]
++unsafe fn unpack_from_frame(inv: Id, frame: &objc::msg::ForwardFrame) {
++    let state = state_mut(inv);
++    let mut gpr_idx = if frame.is_stret != 0 { 1usize } else { 0usize };
++    let mut xmm_idx = 0usize;
++    let mut stack_offset = 0usize;
++
++    for (layout, buf) in state.arg_types.iter().zip(state.args.iter_mut()) {
++        match &layout.abi {
++            AbiClass::Void => {}
++            AbiClass::Registers(ebs) => {
++                let need_gpr = ebs.iter().filter(|e| **e == Eightbyte::Int).count();
++                let need_xmm = ebs.iter().filter(|e| **e == Eightbyte::Sse).count();
++                if gpr_idx + need_gpr <= 6 && xmm_idx + need_xmm <= 8 {
++                    for (eb_i, eb) in ebs.iter().enumerate() {
++                        let word = match eb {
++                            Eightbyte::Int => {
++                                let v = frame.gpr[gpr_idx];
++                                gpr_idx += 1;
++                                v
++                            }
++                            Eightbyte::Sse => {
++                                let v = frame.xmm[xmm_idx][0];
++                                xmm_idx += 1;
++                                v
++                            }
++                            Eightbyte::None => 0,
++                        };
++                        let start = eb_i * 8;
++                        let end = layout.size.min(start + 8);
++                        if start < end {
++                            write_word(&mut buf[start..end], word);
++                        }
++                    }
++                } else {
++                    let align = layout.align.max(8);
++                    stack_offset = stack_offset.next_multiple_of(align);
++                    if !frame.stack_args.is_null() && !buf.is_empty() {
++                        // SAFETY: caller laid stack args out according to SysV ABI.
++                        unsafe {
++                            std::ptr::copy_nonoverlapping(
++                                frame.stack_args.add(stack_offset),
++                                buf.as_mut_ptr(),
++                                buf.len(),
++                            );
++                        }
++                    }
++                    stack_offset += layout.size.next_multiple_of(8);
++                }
++            }
++            AbiClass::Memory => {
++                let align = layout.align.max(8);
++                stack_offset = stack_offset.next_multiple_of(align);
++                if !frame.stack_args.is_null() && !buf.is_empty() {
++                    // SAFETY: caller laid stack args out according to SysV ABI.
++                    unsafe {
++                        std::ptr::copy_nonoverlapping(
++                            frame.stack_args.add(stack_offset),
++                            buf.as_mut_ptr(),
++                            buf.len(),
++                        );
++                    }
++                }
++                stack_offset += layout.size.next_multiple_of(8);
++            }
++        }
++    }
++}
++
++#[cfg(target_arch = "x86_64")]
++unsafe fn pack_return_to_frame(inv: Id, frame: &mut objc::msg::ForwardFrame) {
++    let state = state_ref(inv);
++    if frame.is_stret != 0 {
++        frame.ret_rax = frame.gpr[0];
++        if state.ret_type.abi == AbiClass::Memory
++            && !state.ret_buf.is_empty()
++            && frame.gpr[0] != 0
++        {
++            // SAFETY: caller provided a return buffer of `ret_type.size` in `rdi`.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    state.ret_buf.as_ptr(),
++                    frame.gpr[0] as *mut u8,
++                    state.ret_buf.len(),
++                );
++            }
++        }
++        return;
++    }
++
++    match &state.ret_type.abi {
++        AbiClass::Void | AbiClass::Memory => {}
++        AbiClass::Registers(ebs) => {
++            let mut int_i = 0usize;
++            let mut sse_i = 0usize;
++            for (eb_i, eb) in ebs.iter().enumerate() {
++                let start = eb_i * 8;
++                let end = state.ret_type.size.min(start + 8);
++                let word = if start < end {
++                    read_word(&state.ret_buf[start..end])
++                } else {
++                    0
++                };
++                match eb {
++                    Eightbyte::Int => {
++                        if int_i == 0 {
++                            frame.ret_rax = word;
++                        } else {
++                            frame.ret_rdx = word;
++                        }
++                        int_i += 1;
++                    }
++                    Eightbyte::Sse => {
++                        if sse_i == 0 {
++                            frame.ret_xmm0[0] = word;
++                        } else {
++                            frame.ret_xmm1[0] = word;
++                        }
++                        sse_i += 1;
++                    }
++                    Eightbyte::None => {}
++                }
++            }
++        }
++    }
++}
++
++/// Registered with `objc::msg::set_forward_handler`: asks `receiver` for
++/// `-methodSignatureForSelector:`, builds an `NSInvocation` from the captured
++/// `ForwardFrame`, calls `-forwardInvocation:`, and copies the return value
++/// back into `frame`.
++#[cfg(target_arch = "x86_64")]
++unsafe fn forward_handler(frame: *mut objc::msg::ForwardFrame) -> bool {
++    // SAFETY: `frame` lives on `forward_trampoline`'s stack.
++    let f = unsafe { &mut *frame };
++    let (receiver, sel) = f.receiver_and_sel();
++    if receiver.is_null() || sel.is_null() {
++        return false;
++    }
++
++    let msfs_sel = objc::sel::get("methodSignatureForSelector:");
++    let fi_sel = objc::sel::get("forwardInvocation:");
++    let dnr_sel = objc::sel::get("doesNotRecognizeSelector:");
++    if sel == msfs_sel || sel == fi_sel || sel == dnr_sel {
++        return false;
++    }
++
++    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
++        return false;
++    };
++    let Some(msfs_method) = class.method(msfs_sel) else {
++        return false;
++    };
++    // SAFETY: `-methodSignatureForSelector:` is `NSMethodSignature *(id, SEL, SEL)`.
++    let sig: Id = unsafe {
++        let call: unsafe extern "C" fn(Id, Sel, Sel) -> Id =
++            std::mem::transmute(msfs_method.implementation());
++        call(receiver, msfs_sel, sel)
++    };
++    if sig.is_null() {
++        return false;
++    }
++    // Claim any ARC return value / keep `sig` alive while creating the invocation.
++    let sig = unsafe { objc::api::objc_retainAutoreleasedReturnValue(sig) };
++    let Some(fi_method) = class.method(fi_sel) else {
++        objc::arc::release(sig);
++        return false;
++    };
++    let inv = new_invocation_retained(sig);
++    objc::arc::release(sig);
++    if inv.is_null() {
++        return false;
++    }
++
++    // SAFETY: `inv` is a live `NSInvocation` and `f` is our captured call frame.
++    unsafe { unpack_from_frame(inv, f) };
++
++    // SAFETY: `-forwardInvocation:` is `void (id, SEL, NSInvocation *)`.
++    unsafe {
++        let call: unsafe extern "C" fn(Id, Sel, Id) =
++            std::mem::transmute(fi_method.implementation());
++        call(receiver, fi_sel, inv);
++    }
++
++    // SAFETY: copy the invocation's return value back into `f`.
++    unsafe { pack_return_to_frame(inv, f) };
++    objc::arc::release(inv);
++    true
++}
++
++/// Default `-[NSObject forwardInvocation:]` / `-[NSProxy forwardInvocation:]`:
++/// delegates to `-doesNotRecognizeSelector:[invocation selector]`.
++unsafe extern "C" fn default_forward_invocation(receiver: Id, _sel: Sel, invocation: Id) {
++    let bad_sel = if invocation.is_null() {
++        std::ptr::null()
++    } else {
++        // SAFETY: `NSInvocation` responds to `-selector`.
++        unsafe {
++            let f: unsafe extern "C" fn(Id, Sel) -> Sel =
++                std::mem::transmute(objc::msg::entry());
++            f(invocation, objc::sel::get("selector"))
++        }
++    };
++    let dnr = objc::sel::get("doesNotRecognizeSelector:");
++    if let Some(method) =
++        unsafe { objc::object::class_of(receiver) }.and_then(|c| c.method(dnr))
++    {
++        // SAFETY: `-doesNotRecognizeSelector:` is `void (id, SEL, SEL)`.
++        let f: unsafe extern "C" fn(Id, Sel, Sel) =
++            unsafe { std::mem::transmute(method.implementation()) };
++        unsafe { f(receiver, dnr, bad_sel) };
++        return;
++    }
++    let line = unsafe { objc::msg::describe_unrecognised(receiver, bad_sel) };
++    objc::fail!("{line}");
++}
++
++pub(crate) fn install() {
++    let class = invocation_class();
++    class_methods!(class, {
++        "invocationWithMethodSignature:" => invocation_with_signature, c"@24@0:8@16";
++    });
++    methods!(class, {
++        "methodSignature" => method_signature, c"@16@0:8";
++        "target" => target, c"@16@0:8";
++        "setTarget:" => set_target, c"v24@0:8@16";
++        "selector" => selector, c":16@0:8";
++        "setSelector:" => set_selector, c"v24@0:8:16";
++        "getArgument:atIndex:" => get_argument_at_index, c"v32@0:8^v16q24";
++        "setArgument:atIndex:" => set_argument_at_index, c"v32@0:8^v16q24";
++        "getReturnValue:" => get_return_value, c"v24@0:8^v16";
++        "setReturnValue:" => set_return_value, c"v24@0:8^v16";
++        "retainArguments" => retain_arguments, c"v16@0:8";
++        "argumentsRetained" => arguments_retained, c"B16@0:8";
++        "invoke" => invoke, c"v16@0:8";
++        "invokeWithTarget:" => invoke_with_target, c"v24@0:8@16";
++        "dealloc" => dealloc, c"v16@0:8";
++    });
++
++    let nsobject = objc::class::lookup(c"NSObject").expect("NSObject");
++    methods!(nsobject, {
++        "forwardInvocation:" => default_forward_invocation, c"v24@0:8@16";
++    });
++    class_methods!(nsobject, {
++        "forwardInvocation:" => default_forward_invocation, c"v24@0:8@16";
++    });
++
++    if let Some(nsproxy) = objc::class::lookup(c"NSProxy") {
++        methods!(nsproxy, {
++            "forwardInvocation:" => default_forward_invocation, c"v24@0:8@16";
++        });
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    objc::msg::set_forward_handler(forward_handler);
++}
++
++#[cfg(all(test, target_arch = "x86_64"))]
++mod tests {
++    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
++
++    use super::*;
++    use crate::geometry::{NSPoint, NSRect, NSSize};
++
++    static LAST_DISPATCH_SUM: AtomicI64 = AtomicI64::new(0);
++    static LAST_DISPATCH_OBJ: AtomicUsize = AtomicUsize::new(0);
++    static FORWARD_TARGETS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
++
++    unsafe extern "C" fn client_on_event(
++        _receiver: Id,
++        _sel: Sel,
++        payload: Id,
++        code: i64,
++    ) -> i64 {
++        LAST_DISPATCH_OBJ.store(payload as usize, Ordering::SeqCst);
++        LAST_DISPATCH_SUM.fetch_add(code, Ordering::SeqCst);
++        code * 3
++    }
++
++    unsafe extern "C" fn dummy_method(_receiver: Id, _sel: Sel) {}
++
++    unsafe extern "C" fn dispatcher_signature(receiver: Id, _sel: Sel, asked: Sel) -> Id {
++        let targets = FORWARD_TARGETS.lock().unwrap().clone();
++        let msfs_sel = objc::sel::get("methodSignatureForSelector:");
++        let rts_sel = objc::sel::get("respondsToSelector:");
++        let send_bool: unsafe extern "C" fn(Id, Sel, Sel) -> bool =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_id: unsafe extern "C" fn(Id, Sel, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        for t in targets {
++            let t = t as Id;
++            if unsafe { send_bool(t, rts_sel, asked) } {
++                let sig = unsafe { send_id(t, msfs_sel, asked) };
++                if !sig.is_null() {
++                    return sig;
++                }
++            }
++        }
++        // Fallback dummy signature, just like `LynxLifecycleDispatcher`.
++        let cls = unsafe { objc::object::class_of(receiver) }.unwrap();
++        let imsfs: unsafe extern "C" fn(Id, Sel, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe {
++            imsfs(
++                objc::class::ptr(cls) as Id,
++                objc::sel::get("instanceMethodSignatureForSelector:"),
++                objc::sel::get("dummyMethod"),
++            )
++        }
++    }
++
++    unsafe extern "C" fn dispatcher_forward(_receiver: Id, _sel: Sel, inv: Id) {
++        let send_sel: unsafe extern "C" fn(Id, Sel) -> Sel =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_bool: unsafe extern "C" fn(Id, Sel, Sel) -> bool =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_invoke: unsafe extern "C" fn(Id, Sel, Id) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let asked = unsafe { send_sel(inv, objc::sel::get("selector")) };
++        let targets = FORWARD_TARGETS.lock().unwrap().clone();
++        for t in targets {
++            let t = t as Id;
++            if unsafe { send_bool(t, objc::sel::get("respondsToSelector:"), asked) } {
++                unsafe { send_invoke(inv, objc::sel::get("invokeWithTarget:"), t) };
++            }
++        }
++    }
++
++    #[test]
++    fn invocation_forwards_unrecognized_selector_to_multiple_clients_and_handles_empty_fallback() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let nsobject = objc::class::lookup(c"NSObject").unwrap();
++
++        let client_cls =
++            objc::class::allocate_pair(Some(nsobject), c"RosemaryInvTestClient", 0).unwrap();
++        let event_sel = objc::sel::get("rosemaryLifecycleEvent:code:");
++        client_cls.add_method(
++            event_sel,
++            client_on_event as objc::class::Imp,
++            c"q32@0:8@16q24",
++        );
++        objc::class::register_pair(client_cls);
++
++        let disp_cls =
++            objc::class::allocate_pair(Some(nsobject), c"RosemaryInvTestDispatcher", 0).unwrap();
++        disp_cls.add_method(
++            objc::sel::get("dummyMethod"),
++            dummy_method as objc::class::Imp,
++            c"v16@0:8",
++        );
++        disp_cls.add_method(
++            objc::sel::get("methodSignatureForSelector:"),
++            dispatcher_signature as objc::class::Imp,
++            c"@24@0:8:16",
++        );
++        disp_cls.add_method(
++            objc::sel::get("forwardInvocation:"),
++            dispatcher_forward as objc::class::Imp,
++            c"v24@0:8@16",
++        );
++        objc::class::register_pair(disp_cls);
++
++        let dispatcher = objc::object::create_instance(disp_cls, 0);
++        let c1 = objc::object::create_instance(client_cls, 0);
++        let c2 = objc::object::create_instance(client_cls, 0);
++        let payload = objc::object::create_instance(nsobject, 0);
++
++        let send_event: unsafe extern "C" fn(Id, Sel, Id, i64) -> i64 =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++
++        // 1. With no clients registered, falls back to dummyMethod signature without aborting.
++        FORWARD_TARGETS.lock().unwrap().clear();
++        LAST_DISPATCH_SUM.store(0, Ordering::SeqCst);
++        let empty_ret = unsafe { send_event(dispatcher, event_sel, payload, 7) };
++        assert_eq!(empty_ret, 0);
++        assert_eq!(LAST_DISPATCH_SUM.load(Ordering::SeqCst), 0);
++
++        // 2. With two clients registered, both receive the forwarded call and return value propagates.
++        *FORWARD_TARGETS.lock().unwrap() = vec![c1 as usize, c2 as usize];
++        let ret = unsafe { send_event(dispatcher, event_sel, payload, 14) };
++        assert_eq!(ret, 42);
++        assert_eq!(LAST_DISPATCH_SUM.load(Ordering::SeqCst), 28);
++        assert_eq!(LAST_DISPATCH_OBJ.load(Ordering::SeqCst), payload as usize);
++
++        FORWARD_TARGETS.lock().unwrap().clear();
++        objc::arc::release(payload);
++        objc::arc::release(c2);
++        objc::arc::release(c1);
++        objc::arc::release(dispatcher);
++        objc::arc::pool_pop(pool);
++    }
++
++    unsafe extern "C" fn math_target_mix(
++        _receiver: Id,
++        _sel: Sel,
++        a: i64,
++        b: i64,
++        c: i64,
++        d: i64,
++        e: i64,
++        f: i64,
++        pt: NSPoint,
++        scale: f64,
++    ) -> NSRect {
++        let sum = (a + b + c + d + e + f) as f64;
++        NSRect {
++            origin: NSPoint {
++                x: pt.x * scale,
++                y: pt.y * scale,
++            },
++            size: NSSize {
++                width: sum,
++                height: sum + scale,
++            },
++        }
++    }
++
++    unsafe extern "C" fn math_target_translate_rect(
++        _receiver: Id,
++        _sel: Sel,
++        rect: NSRect,
++        dx: f64,
++        dy: f64,
++    ) -> NSPoint {
++        NSPoint {
++            x: rect.origin.x + rect.size.width + dx,
++            y: rect.origin.y + rect.size.height + dy,
++        }
++    }
++
++    static PROXY_TARGET: AtomicUsize = AtomicUsize::new(0);
++
++    unsafe extern "C" fn proxy_method_signature(_receiver: Id, _sel: Sel, asked: Sel) -> Id {
++        let target = PROXY_TARGET.load(Ordering::Acquire) as Id;
++        let send: unsafe extern "C" fn(Id, Sel, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe { send(target, objc::sel::get("methodSignatureForSelector:"), asked) }
++    }
++
++    unsafe extern "C" fn proxy_forward(_receiver: Id, _sel: Sel, inv: Id) {
++        let target = PROXY_TARGET.load(Ordering::Acquire) as Id;
++        let send: unsafe extern "C" fn(Id, Sel, Id) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        unsafe { send(inv, objc::sel::get("invokeWithTarget:"), target) };
++    }
++
++    #[test]
++    fn nsproxy_forwards_floats_structs_stack_args_and_stret_returns() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let nsobject = objc::class::lookup(c"NSObject").unwrap();
++        let nsproxy = objc::class::lookup(c"NSProxy").unwrap();
++
++        let target_cls =
++            objc::class::allocate_pair(Some(nsobject), c"RosemaryInvAbiTarget", 0).unwrap();
++        let mix_sel = objc::sel::get("mixA:b:c:d:e:f:point:scale:");
++        let rect_sel = objc::sel::get("cornerOfRect:dx:dy:");
++        target_cls.add_method(
++            mix_sel,
++            math_target_mix as objc::class::Imp,
++            c"{CGRect={CGPoint=dd}{CGSize=dd}}88@0:8q16q24q32q40q48q56{CGPoint=dd}64d80",
++        );
++        target_cls.add_method(
++            rect_sel,
++            math_target_translate_rect as objc::class::Imp,
++            c"{CGPoint=dd}64@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16d48d56",
++        );
++        objc::class::register_pair(target_cls);
++
++        let proxy_cls =
++            objc::class::allocate_pair(Some(nsproxy), c"RosemaryInvAbiProxy", 0).unwrap();
++        proxy_cls.add_method(
++            objc::sel::get("methodSignatureForSelector:"),
++            proxy_method_signature as objc::class::Imp,
++            c"@24@0:8:16",
++        );
++        proxy_cls.add_method(
++            objc::sel::get("forwardInvocation:"),
++            proxy_forward as objc::class::Imp,
++            c"v24@0:8@16",
++        );
++        objc::class::register_pair(proxy_cls);
++
++        let target = objc::object::create_instance(target_cls, 0);
++        let proxy = objc::object::create_instance(proxy_cls, 0);
++        PROXY_TARGET.store(target as usize, Ordering::Release);
++
++        // 1. 6 integer args (last 2 spilled to stack!) + NSPoint (2 xmm) + double (1 xmm) -> NSRect (_stret!).
++        let send_mix: unsafe extern "C" fn(
++            Id,
++            Sel,
++            i64,
++            i64,
++            i64,
++            i64,
++            i64,
++            i64,
++            NSPoint,
++            f64,
++        ) -> NSRect = unsafe { std::mem::transmute(objc::msg::entry_stret()) };
++        let rect = unsafe {
++            send_mix(
++                proxy,
++                mix_sel,
++                1,
++                2,
++                3,
++                4,
++                5,
++                6,
++                NSPoint { x: 2.5, y: -4.0 },
++                2.0,
++            )
++        };
++        assert_eq!(rect.origin.x, 5.0);
++        assert_eq!(rect.origin.y, -8.0);
++        assert_eq!(rect.size.width, 21.0);
++        assert_eq!(rect.size.height, 23.0);
++
++        // 2. NSRect passed on stack + 2 doubles -> NSPoint returned in xmm0+xmm1!
++        let send_rect: unsafe extern "C" fn(Id, Sel, NSRect, f64, f64) -> NSPoint =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let pt = unsafe { send_rect(proxy, rect_sel, rect, 0.5, 1.5) };
++        assert_eq!(pt.x, 26.5);
++        assert_eq!(pt.y, 16.5);
++
++        objc::arc::release(proxy);
++        objc::arc::release(target);
++        objc::arc::pool_pop(pool);
++    }
++
++    unsafe extern "C" fn add_two(_receiver: Id, _sel: Sel, x: i64, y: f64) -> f64 {
++        x as f64 + y
++    }
++
++    #[test]
++    fn invocation_direct_api_sets_arguments_retains_and_reads_return_value() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let nsobject = objc::class::lookup(c"NSObject").unwrap();
++        let cls = objc::class::allocate_pair(Some(nsobject), c"RosemaryInvDirect", 0).unwrap();
++        let add_sel = objc::sel::get("addInt:andDouble:");
++        cls.add_method(add_sel, add_two as objc::class::Imp, c"d32@0:8q16d24");
++        objc::class::register_pair(cls);
++
++        let obj = objc::object::create_instance(cls, 0);
++        let send_sig: unsafe extern "C" fn(Id, Sel, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let sig = unsafe { send_sig(obj, objc::sel::get("methodSignatureForSelector:"), add_sel) };
++        assert!(!sig.is_null());
++
++        let inv_cls = objc::class::ptr(invocation_class()) as Id;
++        let send_new: unsafe extern "C" fn(Id, Sel, Id) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let inv = unsafe {
++            send_new(
++                inv_cls,
++                objc::sel::get("invocationWithMethodSignature:"),
++                sig,
++            )
++        };
++        assert!(!inv.is_null());
++
++        let send_set_id: unsafe extern "C" fn(Id, Sel, Id) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_set_sel: unsafe extern "C" fn(Id, Sel, Sel) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_set_arg: unsafe extern "C" fn(Id, Sel, *const c_void, isize) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_get_arg: unsafe extern "C" fn(Id, Sel, *mut c_void, isize) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_void: unsafe extern "C" fn(Id, Sel) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_bool: unsafe extern "C" fn(Id, Sel) -> bool =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_get_ret: unsafe extern "C" fn(Id, Sel, *mut c_void) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++
++        let a: i64 = 10;
++        let b: f64 = 2.75;
++        let mut a_read: i64 = 0;
++        let mut out: f64 = 0.0;
++        unsafe {
++            send_set_id(inv, objc::sel::get("setTarget:"), obj);
++            send_set_sel(inv, objc::sel::get("setSelector:"), add_sel);
++            send_set_arg(
++                inv,
++                objc::sel::get("setArgument:atIndex:"),
++                &raw const a as *const c_void,
++                2,
++            );
++            send_set_arg(
++                inv,
++                objc::sel::get("setArgument:atIndex:"),
++                &raw const b as *const c_void,
++                3,
++            );
++            assert!(!send_bool(inv, objc::sel::get("argumentsRetained")));
++            send_void(inv, objc::sel::get("retainArguments"));
++            assert!(send_bool(inv, objc::sel::get("argumentsRetained")));
++            send_get_arg(
++                inv,
++                objc::sel::get("getArgument:atIndex:"),
++                &raw mut a_read as *mut c_void,
++                2,
++            );
++            assert_eq!(a_read, 10);
++            send_void(inv, objc::sel::get("invoke"));
++            send_get_ret(
++                inv,
++                objc::sel::get("getReturnValue:"),
++                &raw mut out as *mut c_void,
++            );
++        }
++        assert_eq!(out, 12.75);
++
++        objc::arc::release(obj);
++        objc::arc::pool_pop(pool);
++    }
++}
 diff --git a/crates/foundation/src/lib.rs b/crates/foundation/src/lib.rs
-index a189df89..bc88dab2 100644
+index a189df89..4978e83f 100644
 --- a/crates/foundation/src/lib.rs
 +++ b/crates/foundation/src/lib.rs
-@@ -46,6 +46,7 @@ pub mod pool;
+@@ -13,7 +13,7 @@ pub mod boxed;
+ pub mod bundle;
+ pub mod calculate;
+ mod cf_attributed_string;
+-mod characterset;
++pub mod characterset;
+ mod constant;
+ pub mod cookies;
+ pub mod decimal;
+@@ -28,6 +28,7 @@ pub mod filemanager;
+ pub mod formatter;
+ pub mod geometry;
+ mod indexset;
++pub mod invocation;
+ pub mod json;
+ pub mod kvc;
+ pub mod kvo;
+@@ -46,9 +47,11 @@ pub mod pool;
  pub mod processinfo;
  pub mod proxy;
  pub mod runtime;
@@ -1476,7 +4167,17 @@ index a189df89..bc88dab2 100644
  mod signature;
  pub mod string;
  pub mod strings;
-@@ -91,6 +92,7 @@ pub fn bootstrap() {
++mod tables;
+ pub mod task;
+ pub mod thread;
+ pub mod timer;
+@@ -87,10 +90,13 @@ pub fn bootstrap() {
+         uuid::install();
+         runtime::install();
+         signature::install();
++        invocation::install();
++        tables::install();
+         notification::install();
          distributed::install();
          constant::install();
          declare_abstract();
@@ -1484,6 +4185,20 @@ index a189df89..bc88dab2 100644
          bundle::class::install();
          filemanager::install();
          exception::install();
+@@ -323,6 +329,13 @@ pub const CLASSES: &[&str] = &[
+     "NSAppleEventManager",
+     "NSAppleEventDescriptor",
+     "NSMethodSignature",
++    "NSInvocation",
++    "NSHashTable",
++    "NSMapTable",
++    "NSScanner",
++    "NSRegularExpression",
++    "NSTextCheckingResult",
++    "NSAssertionHandler",
+ ];
+ 
+ // The image-resident number classes are `constant::CLASSES`, published the same
 diff --git a/crates/foundation/src/lock.rs b/crates/foundation/src/lock.rs
 new file mode 100644
 index 00000000..c3e1791e
@@ -1690,10 +4405,214 @@ index 00000000..c3e1791e
 +        });
 +    }
 +}
+diff --git a/crates/foundation/src/runtime.rs b/crates/foundation/src/runtime.rs
+index bc37dfff..61301ba3 100644
+--- a/crates/foundation/src/runtime.rs
++++ b/crates/foundation/src/runtime.rs
+@@ -11,6 +11,7 @@ exports::exports! {
+         "NSStringFromSelector" => NSStringFromSelector,
+         "NSClassFromString" => NSClassFromString,
+         "NSStringFromClass" => NSStringFromClass,
++        "NSStringFromProtocol" => NSStringFromProtocol,
+         "NSFileTypeForHFSTypeCode" => NSFileTypeForHFSTypeCode,
+         "NSUserName" => NSUserName,
+         "NSFullUserName" => NSFullUserName,
+@@ -21,6 +22,7 @@ exports::exports! {
+         "CFCharacterSetIsLongCharacterMember" => crate::characterset::CFCharacterSetIsLongCharacterMember,
+         "CFCharacterSetCreateMutable" => crate::characterset::CFCharacterSetCreateMutable,
+         "CFCharacterSetAddCharactersInRange" => crate::characterset::CFCharacterSetAddCharactersInRange,
++        "CFCharacterSetCreateBitmapRepresentation" => crate::characterset::CFCharacterSetCreateBitmapRepresentation,
+         "_NSDictionaryOfVariableBindings" => _NSDictionaryOfVariableBindings,
+     }
+ }
+@@ -213,6 +215,21 @@ unsafe extern "C" fn NSStringFromClass(class: *const objc::class::Class) -> Id {
+     autoreleased(class.name_str())
+ }
+ 
++/// `NSString *NSStringFromProtocol(Protocol *)`.
++unsafe extern "C" fn NSStringFromProtocol(protocol: *const std::ffi::c_void) -> Id {
++    if protocol.is_null() {
++        return std::ptr::null_mut();
++    }
++    // SAFETY: a live protocol object.
++    let name = unsafe { objc::api::protocol_getName(protocol) };
++    if name.is_null() {
++        return std::ptr::null_mut();
++    }
++    // SAFETY: `protocol_getName` returns a NUL-terminated C string.
++    let text = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
++    autoreleased(&text)
++}
++
+ /// `NSString *NSFileTypeForHFSTypeCode(OSType)`.
+ ///
+ /// HFS types use the quoted four-byte spelling Foundation accepts as a file
+diff --git a/crates/foundation/src/signature.rs b/crates/foundation/src/signature.rs
+index d0ac00e0..f62da6c1 100644
+--- a/crates/foundation/src/signature.rs
++++ b/crates/foundation/src/signature.rs
+@@ -64,7 +64,7 @@ fn parse(encoding: &[u8]) -> Option<Parsed> {
+ }
+ 
+ /// The length of the single type at the front of `bytes`, qualifiers included.
+-fn type_length(bytes: &[u8]) -> Option<usize> {
++pub(crate) fn type_length(bytes: &[u8]) -> Option<usize> {
+     let qualifiers = bytes.iter().take_while(|b| b"rnNoORVA".contains(b)).count();
+     let rest = &bytes[qualifiers..];
+     let length = match *rest.first()? {
+@@ -99,8 +99,17 @@ fn bracketed(bytes: &[u8], open: u8, close: u8) -> Option<usize> {
+     None
+ }
+ 
++fn skip_field_name(bytes: &[u8]) -> &[u8] {
++    if bytes.first() == Some(&b'"') {
++        if let Some(end) = bytes[1..].iter().position(|b| *b == b'"') {
++            return &bytes[end + 2..];
++        }
++    }
++    bytes
++}
++
+ /// The size of one x86-64/arm64 type, or `None` where it cannot be known.
+-fn size_of_type(bytes: &[u8]) -> Option<usize> {
++pub(crate) fn size_of_type(bytes: &[u8]) -> Option<usize> {
+     let bytes = &bytes[bytes.iter().take_while(|b| b"rnNoORVA".contains(b)).count()..];
+     Some(match *bytes.first()? {
+         b'c' | b'C' | b'B' => 1,
+@@ -111,9 +120,15 @@ fn size_of_type(bytes: &[u8]) -> Option<usize> {
+         b'v' => 0,
+         b'{' => {
+             let inner = &bytes[1..bytes.len() - 1];
+-            let fields = &inner[inner.iter().position(|b| *b == b'=')? + 1..];
+-            let (mut size, mut align, mut rest) = (0usize, 1usize, fields);
++            let Some(eq) = inner.iter().position(|b| *b == b'=') else {
++                return Some(0);
++            };
++            let (mut size, mut align, mut rest) = (0usize, 1usize, &inner[eq + 1..]);
+             while !rest.is_empty() {
++                rest = skip_field_name(rest);
++                if rest.is_empty() {
++                    break;
++                }
+                 let length = type_length(rest)?;
+                 let field = size_of_type(&rest[..length])?;
+                 let a = alignment_of_type(&rest[..length])?;
+@@ -123,28 +138,87 @@ fn size_of_type(bytes: &[u8]) -> Option<usize> {
+             }
+             size.next_multiple_of(align)
+         }
++        b'(' => {
++            let inner = &bytes[1..bytes.len() - 1];
++            let Some(eq) = inner.iter().position(|b| *b == b'=') else {
++                return Some(0);
++            };
++            let (mut size, mut align, mut rest) = (0usize, 1usize, &inner[eq + 1..]);
++            while !rest.is_empty() {
++                rest = skip_field_name(rest);
++                if rest.is_empty() {
++                    break;
++                }
++                let length = type_length(rest)?;
++                let field = size_of_type(&rest[..length])?;
++                let a = alignment_of_type(&rest[..length])?;
++                size = size.max(field);
++                align = align.max(a);
++                rest = &rest[length..];
++            }
++            size.next_multiple_of(align)
++        }
++        b'[' => {
++            let inner = &bytes[1..bytes.len() - 1];
++            let digits = inner.iter().take_while(|b| b.is_ascii_digit()).count();
++            let count: usize = std::str::from_utf8(&inner[..digits]).ok()?.parse().ok()?;
++            let elem = &inner[digits..];
++            count.checked_mul(size_of_type(elem)?)?
++        }
+         _ => return None,
+     })
+ }
+ 
+-fn alignment_of_type(bytes: &[u8]) -> Option<usize> {
++pub(crate) fn alignment_of_type(bytes: &[u8]) -> Option<usize> {
+     let bytes = &bytes[bytes.iter().take_while(|b| b"rnNoORVA".contains(b)).count()..];
+     match *bytes.first()? {
+-        b'{' => {
++        b'{' | b'(' => {
+             let inner = &bytes[1..bytes.len() - 1];
+-            let mut rest = &inner[inner.iter().position(|b| *b == b'=')? + 1..];
++            let Some(eq) = inner.iter().position(|b| *b == b'=') else {
++                return Some(1);
++            };
++            let mut rest = &inner[eq + 1..];
+             let mut align = 1;
+             while !rest.is_empty() {
++                rest = skip_field_name(rest);
++                if rest.is_empty() {
++                    break;
++                }
+                 let length = type_length(rest)?;
+                 align = align.max(alignment_of_type(&rest[..length])?);
+                 rest = &rest[length..];
+             }
+             Some(align)
+         }
++        b'[' => {
++            let inner = &bytes[1..bytes.len() - 1];
++            let digits = inner.iter().take_while(|b| b.is_ascii_digit()).count();
++            alignment_of_type(&inner[digits..])
++        }
+         _ => size_of_type(bytes).map(|s| s.clamp(1, 8)),
+     }
+ }
+ 
++/// Copy the parsed type encodings (`[return_type, self, _cmd, arg2, ...]`) out
++/// of an `NSMethodSignature` instance.
++pub(crate) fn types_of(signature: Id) -> Option<Vec<Vec<u8>>> {
++    if signature.is_null() {
++        return None;
++    }
++    let sig_cls = signature_class();
++    let cls = unsafe { objc::object::class_of(signature) }?;
++    if !cls.chain().any(|c| std::ptr::eq(c, sig_cls)) {
++        return None;
++    }
++    Some(
++        parsed(signature)
++            .types
++            .iter()
++            .map(|c| c.as_bytes().to_vec())
++            .collect(),
++    )
++}
++
+ fn new_signature(encoding: &[u8]) -> Id {
+     let Some(parsed) = parse(encoding) else {
+         return std::ptr::null_mut();
+@@ -259,6 +333,11 @@ pub(crate) fn install() {
+         "instanceMethodSignatureForSelector:" => instance_method_signature_for_selector,
+             c"@24@0:8:16";
+     });
++    if let Some(nsproxy) = objc::class::lookup(c"NSProxy") {
++        methods!(nsproxy, {
++            "methodSignatureForSelector:" => method_signature_for_selector, c"@24@0:8:16";
++        });
++    }
+ }
+ 
+ #[cfg(test)]
 diff --git a/crates/foundation/src/string.rs b/crates/foundation/src/string.rs
-index 2764ea14..6a7145f4 100644
+index 2764ea14..b2536778 100644
 --- a/crates/foundation/src/string.rs
 +++ b/crates/foundation/src/string.rs
+@@ -139,7 +139,7 @@ unsafe extern "C" fn is_equal_to_string(receiver: Id, _sel: Sel, other: Id) -> b
+ /// # Safety
+ ///
+ /// `receiver` is nil or a string object.
+-unsafe fn units(receiver: Id) -> Vec<u16> {
++pub(crate) unsafe fn units(receiver: Id) -> Vec<u16> {
+     unsafe { corefoundation::string::as_string(receiver as CFTypeRef) }
+         .map(|s| s.units())
+         .unwrap_or_default()
 @@ -303,9 +303,44 @@ unsafe extern "C" fn copy(receiver: Id, _sel: Sel) -> Id {
      objc::arc::retain(receiver)
  }
@@ -1849,7 +4768,60 @@ index 2764ea14..6a7145f4 100644
  /// Replace `range` of a mutable string's UTF-16 units with `insertion`.
  /// Past the end is Apple's range exception, which fails here by name.
  unsafe fn splice(receiver: Id, selector: &str, range: NSRange, insertion: &[u16]) {
-@@ -1323,13 +1444,51 @@ unsafe extern "C" fn get_characters(receiver: Id, sel: Sel, buffer: *mut u16) {
+@@ -1090,15 +1211,41 @@ unsafe extern "C" fn range_of_string_options(
+     _sel: Sel,
+     needle: Id,
+     options: usize,
++) -> NSRange {
++    // SAFETY: `receiver` is a live `NSString`.
++    let len = unsafe { units(receiver) }.len();
++    unsafe {
++        range_of_string_options_range(
++            receiver,
++            _sel,
++            needle,
++            options,
++            NSRange {
++                location: 0,
++                length: len,
++            },
++        )
++    }
++}
++
++unsafe extern "C" fn range_of_string_options_range(
++    receiver: Id,
++    _sel: Sel,
++    needle: Id,
++    options: usize,
++    search: NSRange,
+ ) -> NSRange {
+     // SAFETY: two `NSString`s, or nil.
+-    let (mut haystack, mut needle) = unsafe { (units(receiver), units(needle)) };
+-    if needle.is_empty() {
++    let (all_units, mut needle) = unsafe { (units(receiver), units(needle)) };
++    if needle.is_empty() || search.location > all_units.len() {
+         return NSRange {
+             location: NOT_FOUND,
+             length: 0,
+         };
+     }
++    let start = search.location;
++    let end = start.saturating_add(search.length).min(all_units.len());
++    let mut haystack = all_units[start..end].to_vec();
+     if options & 1 != 0 {
+         for unit in &mut haystack {
+             if *unit <= 0x7f {
+@@ -1127,7 +1274,7 @@ unsafe extern "C" fn range_of_string_options(
+     });
+     match found {
+         Some(at) => NSRange {
+-            location: at,
++            location: start + at,
+             length: needle.len(),
+         },
+         None => NSRange {
+@@ -1323,13 +1470,51 @@ unsafe extern "C" fn get_characters(receiver: Id, sel: Sel, buffer: *mut u16) {
  
  unsafe extern "C" fn lowercase(receiver: Id, _sel: Sel) -> Id {
      // SAFETY: an `NSString`.
@@ -1858,10 +4830,10 @@ index 2764ea14..6a7145f4 100644
 -    let s = corefoundation::string::from_bytes(&whole, false);
 +    let text = String::from_utf8_lossy(&unsafe { bytes(receiver) }).to_lowercase();
 +    let s = corefoundation::string::from_bytes(text.as_bytes(), false);
-+    // SAFETY: a fresh object.
-+    unsafe { api::CFAutorelease(s) as Id }
-+}
-+
+     // SAFETY: a fresh object.
+     unsafe { api::CFAutorelease(s) as Id }
+ }
+ 
 +unsafe extern "C" fn lowercase_with_locale(receiver: Id, sel: Sel, _locale: Id) -> Id {
 +    unsafe { lowercase(receiver, sel) }
 +}
@@ -1893,10 +4865,10 @@ index 2764ea14..6a7145f4 100644
 +        }
 +    }
 +    let s = corefoundation::string::from_bytes(out.as_bytes(), false);
-     // SAFETY: a fresh object.
-     unsafe { api::CFAutorelease(s) as Id }
- }
- 
++    // SAFETY: a fresh object.
++    unsafe { api::CFAutorelease(s) as Id }
++}
++
 +unsafe extern "C" fn capitalized_with_locale(receiver: Id, sel: Sel, _locale: Id) -> Id {
 +    unsafe { capitalized(receiver, sel) }
 +}
@@ -1904,7 +4876,7 @@ index 2764ea14..6a7145f4 100644
  /// The receiver in a Unicode normalization form, autoreleased.
  fn normalized(receiver: Id, form: api::NormalizationForm) -> Id {
      // SAFETY: an `NSString`.
-@@ -1887,6 +2046,10 @@ pub(crate) fn install() {
+@@ -1887,7 +2072,13 @@ pub(crate) fn install() {
          "rangeOfCharacterFromSet:options:" => range_of_character_options, c"{_NSRange=QQ}32@0:8@16Q24";
          "rangeOfCharacterFromSet:options:range:" => range_of_character_in_range,
              c"{_NSRange=QQ}48@0:8@16Q24{_NSRange=QQ}32";
@@ -1913,9 +4885,12 @@ index 2764ea14..6a7145f4 100644
 +        "rangeOfComposedCharacterSequencesForRange:" => range_of_composed_character_sequences_for_range,
 +            c"{_NSRange=QQ}32@0:8{_NSRange=QQ}16";
          "rangeOfString:options:" => range_of_string_options, c"{_NSRange=QQ}32@0:8@16Q24";
++        "rangeOfString:options:range:" => range_of_string_options_range,
++            c"{_NSRange=QQ}48@0:8@16Q24{_NSRange=QQ}32";
          "containsString:" => contains_string, c"B24@0:8@16";
          "hasPrefix:" => has_prefix, c"B24@0:8@16";
-@@ -1897,7 +2060,14 @@ pub(crate) fn install() {
+         "hasSuffix:" => has_suffix, c"B24@0:8@16";
+@@ -1897,7 +2088,14 @@ pub(crate) fn install() {
          "componentsSeparatedByString:" => components_separated_by_string, c"@24@0:8@16";
          "componentsSeparatedByCharactersInSet:" => components_separated_by_characters, c"@24@0:8@16";
          "lowercaseString" => lowercase, c"@16@0:8";
@@ -1930,6 +4905,1643 @@ index 2764ea14..6a7145f4 100644
          "precomposedStringWithCanonicalMapping" => precomposed_canonical, c"@16@0:8";
          "decomposedStringWithCanonicalMapping" => decomposed_canonical, c"@16@0:8";
          "precomposedStringWithCompatibilityMapping" => precomposed_compatibility, c"@16@0:8";
+diff --git a/crates/foundation/src/tables.rs b/crates/foundation/src/tables.rs
+new file mode 100644
+index 00000000..f7928cdb
+--- /dev/null
++++ b/crates/foundation/src/tables.rs
+@@ -0,0 +1,1631 @@
++//! `NSHashTable`, `NSMapTable`, `NSScanner`, `NSRegularExpression`,
++//! `NSTextCheckingResult`, and `NSAssertionHandler`.
++
++use std::ffi::c_void;
++use std::sync::Mutex;
++
++use objc::object::Id;
++use objc::sel::Sel;
++
++use crate::define::{class_methods, methods};
++use crate::geometry::NSRange;
++
++const NOT_FOUND: usize = usize::MAX;
++/// `NSPointerFunctionsWeakMemory` (`5`).
++const WEAK_MEMORY: usize = 5;
++/// `NSPointerFunctionsObjectPointerPersonality` (`1 << 9`).
++const POINTER_PERSONALITY: usize = 1 << 9;
++
++fn is_weak_options(options: usize) -> bool {
++    (options & 0xff) == WEAK_MEMORY
++}
++
++fn is_pointer_personality(options: usize) -> bool {
++    (options & POINTER_PERSONALITY) != 0
++}
++
++/// One strong or weak Objective-C object reference.
++enum Slot {
++    Strong(Id),
++    /// Stable heap cell registered with `objc_initWeak` / `objc_destroyWeak`.
++    Weak(Box<Id>),
++}
++
++// SAFETY: ObjC retain/release and weak-table operations are thread-safe.
++unsafe impl Send for Slot {}
++
++impl Slot {
++    fn new(object: Id, weak: bool) -> Self {
++        if weak {
++            let mut cell: Box<Id> = Box::new(std::ptr::null_mut());
++            // SAFETY: `cell` has a stable heap address until `Drop` calls `objc_destroyWeak`.
++            unsafe { objc::api::objc_initWeak(cell.as_mut(), object) };
++            Self::Weak(cell)
++        } else {
++            Self::Strong(objc::arc::retain(object))
++        }
++    }
++
++    /// Load a retained reference, or null if a weak referent was deallocated.
++    fn load_retained(&mut self) -> Id {
++        match self {
++            Self::Strong(id) => objc::arc::retain(*id),
++            Self::Weak(cell) => unsafe { objc::api::objc_loadWeakRetained(cell.as_mut()) },
++        }
++    }
++}
++
++impl Drop for Slot {
++    fn drop(&mut self) {
++        match self {
++            Self::Strong(id) => {
++                if !id.is_null() {
++                    objc::arc::release(*id);
++                }
++            }
++            Self::Weak(cell) => {
++                // SAFETY: matches `objc_initWeak` in `Slot::new`.
++                unsafe { objc::api::objc_destroyWeak(cell.as_mut()) };
++            }
++        }
++    }
++}
++
++fn objects_match(a: Id, b: Id, pointer_personality: bool) -> bool {
++    if a == b {
++        return true;
++    }
++    if pointer_personality || a.is_null() || b.is_null() {
++        return false;
++    }
++    // SAFETY: `-isEqual:` is `BOOL (id, SEL, id)`.
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel, Id) -> bool = std::mem::transmute(objc::msg::entry());
++        f(a, objc::sel::get("isEqual:"), b)
++    }
++}
++
++// ---------------------------------------------------------------------------
++// NSHashTable
++// ---------------------------------------------------------------------------
++
++#[repr(C)]
++struct HashTableObj {
++    isa: *const c_void,
++    inner: *mut Mutex<HashTableInner>,
++}
++
++struct HashTableInner {
++    weak: bool,
++    pointer_personality: bool,
++    entries: Vec<Slot>,
++}
++
++impl HashTableInner {
++    fn compact_and_collect(&mut self) -> Vec<Id> {
++        let mut live = Vec::with_capacity(self.entries.len());
++        let mut kept = Vec::with_capacity(self.entries.len());
++        for mut slot in self.entries.drain(..) {
++            let obj = slot.load_retained();
++            if !obj.is_null() {
++                live.push(obj);
++                kept.push(slot);
++            }
++        }
++        self.entries = kept;
++        live
++    }
++}
++
++fn hash_table_class() -> &'static objc::class::Class {
++    corefoundation::base::register(
++        c"NSHashTable",
++        None,
++        std::mem::size_of::<HashTableObj>(),
++        false,
++    )
++}
++
++fn ensure_hash_inner(receiver: Id) -> &'static Mutex<HashTableInner> {
++    let obj = receiver as *mut HashTableObj;
++    // SAFETY: installed only on `NSHashTable`.
++    unsafe {
++        if (*obj).inner.is_null() {
++            (*obj).inner = Box::into_raw(Box::new(Mutex::new(HashTableInner {
++                weak: false,
++                pointer_personality: false,
++                entries: Vec::new(),
++            })));
++        }
++        &*(*obj).inner
++    }
++}
++
++unsafe extern "C" fn hash_init_options_capacity(
++    receiver: Id,
++    _sel: Sel,
++    options: usize,
++    capacity: usize,
++) -> Id {
++    if receiver.is_null() {
++        return receiver;
++    }
++    let inner = ensure_hash_inner(receiver);
++    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
++    guard.weak = is_weak_options(options);
++    guard.pointer_personality = is_pointer_personality(options);
++    guard.entries.reserve(capacity.min(4096));
++    receiver
++}
++
++unsafe extern "C" fn hash_init(receiver: Id, sel: Sel) -> Id {
++    unsafe { hash_init_options_capacity(receiver, sel, 0, 0) }
++}
++
++unsafe extern "C" fn hash_with_options(class: Id, _sel: Sel, options: usize) -> Id {
++    let cls = unsafe { objc::class::from_ptr(class as *const objc::class::Class) }
++        .unwrap_or_else(hash_table_class);
++    let inst = objc::object::create_instance(cls, 0);
++    unsafe { hash_init_options_capacity(inst, objc::sel::get("initWithOptions:capacity:"), options, 0) };
++    objc::arc::autorelease(inst)
++}
++
++unsafe extern "C" fn hash_weak(class: Id, sel: Sel) -> Id {
++    unsafe { hash_with_options(class, sel, WEAK_MEMORY) }
++}
++
++unsafe extern "C" fn hash_strong(class: Id, sel: Sel) -> Id {
++    unsafe { hash_with_options(class, sel, 0) }
++}
++
++unsafe extern "C" fn hash_add(receiver: Id, _sel: Sel, object: Id) {
++    if object.is_null() {
++        return;
++    }
++    let mut guard = ensure_hash_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let ptr_eq = guard.pointer_personality;
++    let exists = live.iter().any(|&existing| objects_match(existing, object, ptr_eq));
++    for obj in live {
++        objc::arc::release(obj);
++    }
++    if !exists {
++        let weak = guard.weak;
++        guard.entries.push(Slot::new(object, weak));
++    }
++}
++
++unsafe extern "C" fn hash_remove(receiver: Id, _sel: Sel, object: Id) {
++    if object.is_null() {
++        return;
++    }
++    let mut guard = ensure_hash_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let ptr_eq = guard.pointer_personality;
++    let mut kept = Vec::with_capacity(guard.entries.len());
++    for mut slot in guard.entries.drain(..) {
++        let existing = slot.load_retained();
++        if existing.is_null() {
++            continue;
++        }
++        let matched = objects_match(existing, object, ptr_eq);
++        objc::arc::release(existing);
++        if !matched {
++            kept.push(slot);
++        }
++    }
++    guard.entries = kept;
++}
++
++unsafe extern "C" fn hash_remove_all(receiver: Id, _sel: Sel) {
++    ensure_hash_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .entries
++        .clear();
++}
++
++unsafe extern "C" fn hash_member(receiver: Id, _sel: Sel, object: Id) -> Id {
++    if object.is_null() {
++        return std::ptr::null_mut();
++    }
++    let mut guard = ensure_hash_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let ptr_eq = guard.pointer_personality;
++    let mut found: Id = std::ptr::null_mut();
++    for obj in live {
++        if found.is_null() && objects_match(obj, object, ptr_eq) {
++            found = objc::arc::autorelease(obj);
++        } else {
++            objc::arc::release(obj);
++        }
++    }
++    found
++}
++
++unsafe extern "C" fn hash_contains(receiver: Id, sel: Sel, object: Id) -> bool {
++    !unsafe { hash_member(receiver, sel, object) }.is_null()
++}
++
++unsafe extern "C" fn hash_all_objects(receiver: Id, _sel: Sel) -> Id {
++    let mut guard = ensure_hash_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let raw: Vec<*const c_void> = live.iter().map(|&p| p as *const c_void).collect();
++    let arr = corefoundation::collections::new_array(
++        &raw,
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    for obj in live {
++        objc::arc::release(obj);
++    }
++    objc::arc::autorelease(arr as Id)
++}
++
++unsafe extern "C" fn hash_any_object(receiver: Id, _sel: Sel) -> Id {
++    let mut guard = ensure_hash_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let mut first: Id = std::ptr::null_mut();
++    for obj in live {
++        if first.is_null() {
++            first = objc::arc::autorelease(obj);
++        } else {
++            objc::arc::release(obj);
++        }
++    }
++    first
++}
++
++unsafe extern "C" fn hash_count(receiver: Id, _sel: Sel) -> usize {
++    let mut guard = ensure_hash_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let n = live.len();
++    for obj in live {
++        objc::arc::release(obj);
++    }
++    n
++}
++
++unsafe extern "C" fn hash_object_enumerator(receiver: Id, sel: Sel) -> Id {
++    let all = unsafe { hash_all_objects(receiver, sel) };
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
++        f(all, objc::sel::get("objectEnumerator"))
++    }
++}
++
++unsafe extern "C" fn hash_set_representation(receiver: Id, sel: Sel) -> Id {
++    let all = unsafe { hash_all_objects(receiver, sel) };
++    let set_cls = objc::class::lookup(c"NSSet").expect("NSSet");
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc::msg::entry());
++        f(
++            objc::class::ptr(set_cls) as Id,
++            objc::sel::get("setWithArray:"),
++            all,
++        )
++    }
++}
++
++unsafe extern "C" fn hash_copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut c_void) -> Id {
++    let mut guard = ensure_hash_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let weak = guard.weak;
++    let ptr_eq = guard.pointer_personality;
++    let live = guard.compact_and_collect();
++    drop(guard);
++    let inst = objc::object::create_instance(hash_table_class(), 0);
++    {
++        let mut dst = ensure_hash_inner(inst)
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        dst.weak = weak;
++        dst.pointer_personality = ptr_eq;
++        for obj in live {
++            dst.entries.push(Slot::new(obj, weak));
++            objc::arc::release(obj);
++        }
++    }
++    inst
++}
++
++unsafe extern "C" fn hash_count_by_enumerating(
++    receiver: Id,
++    sel: Sel,
++    state: *mut c_void,
++    stackbuf: *mut Id,
++    len: usize,
++) -> usize {
++    let all = unsafe { hash_all_objects(receiver, sel) };
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel, *mut c_void, *mut Id, usize) -> usize =
++            std::mem::transmute(objc::msg::entry());
++        f(all, sel, state, stackbuf, len)
++    }
++}
++
++unsafe extern "C" fn hash_dealloc(receiver: Id, _sel: Sel) {
++    let obj = receiver as *mut HashTableObj;
++    unsafe {
++        if !(*obj).inner.is_null() {
++            drop(Box::from_raw((*obj).inner));
++            (*obj).inner = std::ptr::null_mut();
++        }
++    }
++    objc::arc::finalize(receiver);
++}
++
++// ---------------------------------------------------------------------------
++// NSMapTable
++// ---------------------------------------------------------------------------
++
++#[repr(C)]
++struct MapTableObj {
++    isa: *const c_void,
++    inner: *mut Mutex<MapTableInner>,
++}
++
++struct MapTableInner {
++    weak_keys: bool,
++    weak_values: bool,
++    pointer_keys: bool,
++    entries: Vec<(Slot, Slot)>,
++}
++
++impl MapTableInner {
++    fn compact_and_collect(&mut self) -> Vec<(Id, Id)> {
++        let mut live = Vec::with_capacity(self.entries.len());
++        let mut kept = Vec::with_capacity(self.entries.len());
++        for (mut k, mut v) in self.entries.drain(..) {
++            let ko = k.load_retained();
++            let vo = v.load_retained();
++            if !ko.is_null() && !vo.is_null() {
++                live.push((ko, vo));
++                kept.push((k, v));
++            } else {
++                if !ko.is_null() {
++                    objc::arc::release(ko);
++                }
++                if !vo.is_null() {
++                    objc::arc::release(vo);
++                }
++            }
++        }
++        self.entries = kept;
++        live
++    }
++}
++
++fn map_table_class() -> &'static objc::class::Class {
++    corefoundation::base::register(
++        c"NSMapTable",
++        None,
++        std::mem::size_of::<MapTableObj>(),
++        false,
++    )
++}
++
++fn ensure_map_inner(receiver: Id) -> &'static Mutex<MapTableInner> {
++    let obj = receiver as *mut MapTableObj;
++    unsafe {
++        if (*obj).inner.is_null() {
++            (*obj).inner = Box::into_raw(Box::new(Mutex::new(MapTableInner {
++                weak_keys: false,
++                weak_values: false,
++                pointer_keys: false,
++                entries: Vec::new(),
++            })));
++        }
++        &*(*obj).inner
++    }
++}
++
++unsafe extern "C" fn map_init_options(
++    receiver: Id,
++    _sel: Sel,
++    key_options: usize,
++    value_options: usize,
++    capacity: usize,
++) -> Id {
++    if receiver.is_null() {
++        return receiver;
++    }
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    guard.weak_keys = is_weak_options(key_options);
++    guard.weak_values = is_weak_options(value_options);
++    guard.pointer_keys = is_pointer_personality(key_options);
++    guard.entries.reserve(capacity.min(4096));
++    receiver
++}
++
++unsafe extern "C" fn map_init(receiver: Id, sel: Sel) -> Id {
++    unsafe { map_init_options(receiver, sel, 0, 0, 0) }
++}
++
++unsafe extern "C" fn map_with_options(
++    class: Id,
++    _sel: Sel,
++    key_options: usize,
++    value_options: usize,
++) -> Id {
++    let cls = unsafe { objc::class::from_ptr(class as *const objc::class::Class) }
++        .unwrap_or_else(map_table_class);
++    let inst = objc::object::create_instance(cls, 0);
++    unsafe {
++        map_init_options(
++            inst,
++            objc::sel::get("initWithKeyOptions:valueOptions:capacity:"),
++            key_options,
++            value_options,
++            0,
++        )
++    };
++    objc::arc::autorelease(inst)
++}
++
++unsafe extern "C" fn map_weak_to_strong(class: Id, sel: Sel) -> Id {
++    unsafe { map_with_options(class, sel, WEAK_MEMORY, 0) }
++}
++
++unsafe extern "C" fn map_strong_to_weak(class: Id, sel: Sel) -> Id {
++    unsafe { map_with_options(class, sel, 0, WEAK_MEMORY) }
++}
++
++unsafe extern "C" fn map_weak_to_weak(class: Id, sel: Sel) -> Id {
++    unsafe { map_with_options(class, sel, WEAK_MEMORY, WEAK_MEMORY) }
++}
++
++unsafe extern "C" fn map_strong_to_strong(class: Id, sel: Sel) -> Id {
++    unsafe { map_with_options(class, sel, 0, 0) }
++}
++
++unsafe extern "C" fn map_object_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
++    if key.is_null() {
++        return std::ptr::null_mut();
++    }
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let ptr_eq = guard.pointer_keys;
++    let live = guard.compact_and_collect();
++    let mut found: Id = std::ptr::null_mut();
++    for (k, v) in live {
++        if found.is_null() && objects_match(k, key, ptr_eq) {
++            found = objc::arc::autorelease(v);
++        } else {
++            objc::arc::release(v);
++        }
++        objc::arc::release(k);
++    }
++    found
++}
++
++unsafe extern "C" fn map_set_object_for_key(receiver: Id, _sel: Sel, value: Id, key: Id) {
++    if key.is_null() {
++        return;
++    }
++    if value.is_null() {
++        unsafe { map_remove_object_for_key(receiver, _sel, key) };
++        return;
++    }
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let ptr_eq = guard.pointer_keys;
++    let weak_k = guard.weak_keys;
++    let weak_v = guard.weak_values;
++    let mut kept = Vec::with_capacity(guard.entries.len() + 1);
++    let mut replaced = false;
++    for (mut k, mut v) in guard.entries.drain(..) {
++        let ko = k.load_retained();
++        let vo = v.load_retained();
++        if ko.is_null() || vo.is_null() {
++            if !ko.is_null() {
++                objc::arc::release(ko);
++            }
++            if !vo.is_null() {
++                objc::arc::release(vo);
++            }
++            continue;
++        }
++        let matched = objects_match(ko, key, ptr_eq);
++        objc::arc::release(ko);
++        objc::arc::release(vo);
++        if matched {
++            kept.push((k, Slot::new(value, weak_v)));
++            replaced = true;
++        } else {
++            kept.push((k, v));
++        }
++    }
++    if !replaced {
++        kept.push((Slot::new(key, weak_k), Slot::new(value, weak_v)));
++    }
++    guard.entries = kept;
++}
++
++unsafe extern "C" fn map_remove_object_for_key(receiver: Id, _sel: Sel, key: Id) {
++    if key.is_null() {
++        return;
++    }
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let ptr_eq = guard.pointer_keys;
++    let mut kept = Vec::with_capacity(guard.entries.len());
++    for (mut k, mut v) in guard.entries.drain(..) {
++        let ko = k.load_retained();
++        let vo = v.load_retained();
++        if ko.is_null() || vo.is_null() {
++            if !ko.is_null() {
++                objc::arc::release(ko);
++            }
++            if !vo.is_null() {
++                objc::arc::release(vo);
++            }
++            continue;
++        }
++        let matched = objects_match(ko, key, ptr_eq);
++        objc::arc::release(ko);
++        objc::arc::release(vo);
++        if !matched {
++            kept.push((k, v));
++        }
++    }
++    guard.entries = kept;
++}
++
++unsafe extern "C" fn map_remove_all(receiver: Id, _sel: Sel) {
++    ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .entries
++        .clear();
++}
++
++unsafe extern "C" fn map_count(receiver: Id, _sel: Sel) -> usize {
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let n = live.len();
++    for (k, v) in live {
++        objc::arc::release(k);
++        objc::arc::release(v);
++    }
++    n
++}
++
++unsafe extern "C" fn map_key_enumerator(receiver: Id, _sel: Sel) -> Id {
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let keys: Vec<*const c_void> = live.iter().map(|&(k, _)| k as *const c_void).collect();
++    let arr = corefoundation::collections::new_array(
++        &keys,
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    for (k, v) in live {
++        objc::arc::release(k);
++        objc::arc::release(v);
++    }
++    let arr = objc::arc::autorelease(arr as Id);
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
++        f(arr, objc::sel::get("objectEnumerator"))
++    }
++}
++
++unsafe extern "C" fn map_object_enumerator(receiver: Id, _sel: Sel) -> Id {
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let vals: Vec<*const c_void> = live.iter().map(|&(_, v)| v as *const c_void).collect();
++    let arr = corefoundation::collections::new_array(
++        &vals,
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    for (k, v) in live {
++        objc::arc::release(k);
++        objc::arc::release(v);
++    }
++    let arr = objc::arc::autorelease(arr as Id);
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
++        f(arr, objc::sel::get("objectEnumerator"))
++    }
++}
++
++unsafe extern "C" fn map_dictionary_representation(receiver: Id, _sel: Sel) -> Id {
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let pairs: Vec<(*const c_void, *const c_void)> = live
++        .iter()
++        .map(|&(k, v)| (k as *const c_void, v as *const c_void))
++        .collect();
++    let dict = corefoundation::collections::new_dictionary(
++        &pairs,
++        corefoundation::callbacks::Policy::from_key_callbacks(),
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    for (k, v) in live {
++        objc::arc::release(k);
++        objc::arc::release(v);
++    }
++    objc::arc::autorelease(dict as Id)
++}
++
++unsafe extern "C" fn map_count_by_enumerating(
++    receiver: Id,
++    sel: Sel,
++    state: *mut c_void,
++    stackbuf: *mut Id,
++    len: usize,
++) -> usize {
++    let mut guard = ensure_map_inner(receiver)
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let live = guard.compact_and_collect();
++    let keys: Vec<*const c_void> = live.iter().map(|&(k, _)| k as *const c_void).collect();
++    let arr = corefoundation::collections::new_array(
++        &keys,
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    for (k, v) in live {
++        objc::arc::release(k);
++        objc::arc::release(v);
++    }
++    let arr = objc::arc::autorelease(arr as Id);
++    unsafe {
++        let f: unsafe extern "C" fn(Id, Sel, *mut c_void, *mut Id, usize) -> usize =
++            std::mem::transmute(objc::msg::entry());
++        f(arr, sel, state, stackbuf, len)
++    }
++}
++
++unsafe extern "C" fn map_dealloc(receiver: Id, _sel: Sel) {
++    let obj = receiver as *mut MapTableObj;
++    unsafe {
++        if !(*obj).inner.is_null() {
++            drop(Box::from_raw((*obj).inner));
++            (*obj).inner = std::ptr::null_mut();
++        }
++    }
++    objc::arc::finalize(receiver);
++}
++
++// ---------------------------------------------------------------------------
++// NSScanner
++// ---------------------------------------------------------------------------
++
++#[repr(C)]
++struct ScannerObj {
++    isa: *const c_void,
++    inner: *mut ScannerInner,
++}
++
++struct ScannerInner {
++    string: Id,
++    units: Vec<u16>,
++    location: usize,
++    skip_set: Id,
++    case_sensitive: bool,
++}
++
++fn scanner_class() -> &'static objc::class::Class {
++    corefoundation::base::register(
++        c"NSScanner",
++        None,
++        std::mem::size_of::<ScannerObj>(),
++        false,
++    )
++}
++
++fn scanner_inner(receiver: Id) -> &'static mut ScannerInner {
++    let obj = receiver as *mut ScannerObj;
++    unsafe {
++        if (*obj).inner.is_null() {
++            let empty = crate::string::from_str("");
++            (*obj).inner = Box::into_raw(Box::new(ScannerInner {
++                string: empty,
++                units: Vec::new(),
++                location: 0,
++                skip_set: std::ptr::null_mut(),
++                case_sensitive: false,
++            }));
++        }
++        &mut *(*obj).inner
++    }
++}
++
++fn skip_whitespace(inner: &mut ScannerInner) {
++    if !inner.skip_set.is_null() {
++        while inner.location < inner.units.len() {
++            let ch = inner.units[inner.location];
++            let in_set = unsafe {
++                let f: unsafe extern "C" fn(Id, Sel, u16) -> bool =
++                    std::mem::transmute(objc::msg::entry());
++                f(inner.skip_set, objc::sel::get("characterIsMember:"), ch)
++            };
++            if in_set {
++                inner.location += 1;
++            } else {
++                break;
++            }
++        }
++    } else {
++        while inner.location < inner.units.len() {
++            let ch = inner.units[inner.location];
++            if matches!(ch, 0x09..=0x0d | 0x20) {
++                inner.location += 1;
++            } else {
++                break;
++            }
++        }
++    }
++}
++
++unsafe extern "C" fn scanner_init_with_string(receiver: Id, _sel: Sel, string: Id) -> Id {
++    if receiver.is_null() {
++        return receiver;
++    }
++    let copied = if string.is_null() {
++        crate::string::from_str("")
++    } else {
++        objc::arc::retain(string)
++    };
++    let units = unsafe { crate::string::units(copied) };
++    let obj = receiver as *mut ScannerObj;
++    unsafe {
++        if !(*obj).inner.is_null() {
++            let old = Box::from_raw((*obj).inner);
++            objc::arc::release(old.string);
++            objc::arc::release(old.skip_set);
++        }
++        (*obj).inner = Box::into_raw(Box::new(ScannerInner {
++            string: copied,
++            units,
++            location: 0,
++            skip_set: std::ptr::null_mut(),
++            case_sensitive: false,
++        }));
++    }
++    receiver
++}
++
++unsafe extern "C" fn scanner_with_string(class: Id, _sel: Sel, string: Id) -> Id {
++    let cls = unsafe { objc::class::from_ptr(class as *const objc::class::Class) }
++        .unwrap_or_else(scanner_class);
++    let inst = objc::object::create_instance(cls, 0);
++    unsafe { scanner_init_with_string(inst, objc::sel::get("initWithString:"), string) };
++    objc::arc::autorelease(inst)
++}
++
++unsafe extern "C" fn scanner_string(receiver: Id, _sel: Sel) -> Id {
++    scanner_inner(receiver).string
++}
++
++unsafe extern "C" fn scanner_location(receiver: Id, _sel: Sel) -> usize {
++    scanner_inner(receiver).location
++}
++
++unsafe extern "C" fn scanner_set_location(receiver: Id, _sel: Sel, loc: usize) {
++    let inner = scanner_inner(receiver);
++    inner.location = loc.min(inner.units.len());
++}
++
++unsafe extern "C" fn scanner_is_at_end(receiver: Id, _sel: Sel) -> bool {
++    let inner = scanner_inner(receiver);
++    let saved = inner.location;
++    skip_whitespace(inner);
++    let at_end = inner.location >= inner.units.len();
++    inner.location = saved;
++    at_end
++}
++
++unsafe extern "C" fn scanner_skip_set(receiver: Id, _sel: Sel) -> Id {
++    scanner_inner(receiver).skip_set
++}
++
++unsafe extern "C" fn scanner_set_skip_set(receiver: Id, _sel: Sel, set: Id) {
++    let inner = scanner_inner(receiver);
++    let old = std::mem::replace(&mut inner.skip_set, objc::arc::retain(set));
++    objc::arc::release(old);
++}
++
++unsafe extern "C" fn scanner_case_sensitive(receiver: Id, _sel: Sel) -> bool {
++    scanner_inner(receiver).case_sensitive
++}
++
++unsafe extern "C" fn scanner_set_case_sensitive(receiver: Id, _sel: Sel, value: bool) {
++    scanner_inner(receiver).case_sensitive = value;
++}
++
++unsafe extern "C" fn scanner_scan_long_long(receiver: Id, _sel: Sel, out: *mut i64) -> bool {
++    let inner = scanner_inner(receiver);
++    let saved = inner.location;
++    skip_whitespace(inner);
++    let start = inner.location;
++    let mut i = start;
++    if i < inner.units.len() && (inner.units[i] == b'+' as u16 || inner.units[i] == b'-' as u16) {
++        i += 1;
++    }
++    let digits_start = i;
++    while i < inner.units.len() && (b'0' as u16..=b'9' as u16).contains(&inner.units[i]) {
++        i += 1;
++    }
++    if i == digits_start {
++        inner.location = saved;
++        return false;
++    }
++    let s = String::from_utf16_lossy(&inner.units[start..i]);
++    let val = s.parse::<i64>().unwrap_or_else(|_| {
++        if s.starts_with('-') {
++            i64::MIN
++        } else {
++            i64::MAX
++        }
++    });
++    inner.location = i;
++    if !out.is_null() {
++        unsafe { *out = val };
++    }
++    true
++}
++
++unsafe extern "C" fn scanner_scan_int(receiver: Id, sel: Sel, out: *mut i32) -> bool {
++    let mut val = 0i64;
++    if !unsafe { scanner_scan_long_long(receiver, sel, &mut val) } {
++        return false;
++    }
++    if !out.is_null() {
++        unsafe { *out = val.clamp(i32::MIN as i64, i32::MAX as i64) as i32 };
++    }
++    true
++}
++
++unsafe extern "C" fn scanner_scan_hex_long_long(receiver: Id, _sel: Sel, out: *mut u64) -> bool {
++    let inner = scanner_inner(receiver);
++    let saved = inner.location;
++    skip_whitespace(inner);
++    let mut i = inner.location;
++    if i + 1 < inner.units.len()
++        && inner.units[i] == b'0' as u16
++        && (inner.units[i + 1] == b'x' as u16 || inner.units[i + 1] == b'X' as u16)
++    {
++        i += 2;
++    }
++    let digits_start = i;
++    while i < inner.units.len()
++        && inner.units[i] <= 0x7f
++        && (inner.units[i] as u8).is_ascii_hexdigit()
++    {
++        i += 1;
++    }
++    if i == digits_start {
++        inner.location = saved;
++        return false;
++    }
++    let s = String::from_utf16_lossy(&inner.units[digits_start..i]);
++    let val = u64::from_str_radix(&s, 16).unwrap_or(u64::MAX);
++    inner.location = i;
++    if !out.is_null() {
++        unsafe { *out = val };
++    }
++    true
++}
++
++unsafe extern "C" fn scanner_scan_hex_int(receiver: Id, sel: Sel, out: *mut u32) -> bool {
++    let mut val = 0u64;
++    if !unsafe { scanner_scan_hex_long_long(receiver, sel, &mut val) } {
++        return false;
++    }
++    if !out.is_null() {
++        unsafe { *out = val.min(u32::MAX as u64) as u32 };
++    }
++    true
++}
++
++unsafe extern "C" fn scanner_scan_double(receiver: Id, _sel: Sel, out: *mut f64) -> bool {
++    let inner = scanner_inner(receiver);
++    let saved = inner.location;
++    skip_whitespace(inner);
++    let start = inner.location;
++    let mut i = start;
++    if i < inner.units.len() && (inner.units[i] == b'+' as u16 || inner.units[i] == b'-' as u16) {
++        i += 1;
++    }
++    let mut has_digit = false;
++    while i < inner.units.len() && (b'0' as u16..=b'9' as u16).contains(&inner.units[i]) {
++        has_digit = true;
++        i += 1;
++    }
++    if i < inner.units.len() && inner.units[i] == b'.' as u16 {
++        i += 1;
++        while i < inner.units.len() && (b'0' as u16..=b'9' as u16).contains(&inner.units[i]) {
++            has_digit = true;
++            i += 1;
++        }
++    }
++    if !has_digit {
++        inner.location = saved;
++        return false;
++    }
++    if i < inner.units.len() && (inner.units[i] == b'e' as u16 || inner.units[i] == b'E' as u16) {
++        let exp_start = i;
++        i += 1;
++        if i < inner.units.len() && (inner.units[i] == b'+' as u16 || inner.units[i] == b'-' as u16)
++        {
++            i += 1;
++        }
++        let exp_digits = i;
++        while i < inner.units.len() && (b'0' as u16..=b'9' as u16).contains(&inner.units[i]) {
++            i += 1;
++        }
++        if i == exp_digits {
++            i = exp_start;
++        }
++    }
++    let s = String::from_utf16_lossy(&inner.units[start..i]);
++    let Ok(val) = s.parse::<f64>() else {
++        inner.location = saved;
++        return false;
++    };
++    inner.location = i;
++    if !out.is_null() {
++        unsafe { *out = val };
++    }
++    true
++}
++
++unsafe extern "C" fn scanner_scan_float(receiver: Id, sel: Sel, out: *mut f32) -> bool {
++    let mut val = 0.0f64;
++    if !unsafe { scanner_scan_double(receiver, sel, &mut val) } {
++        return false;
++    }
++    if !out.is_null() {
++        unsafe { *out = val as f32 };
++    }
++    true
++}
++
++unsafe extern "C" fn scanner_scan_string(
++    receiver: Id,
++    _sel: Sel,
++    target: Id,
++    out: *mut Id,
++) -> bool {
++    let inner = scanner_inner(receiver);
++    let needle = unsafe { crate::string::units(target) };
++    if needle.is_empty() {
++        return false;
++    }
++    let saved = inner.location;
++    skip_whitespace(inner);
++    if inner.location + needle.len() > inner.units.len() {
++        inner.location = saved;
++        return false;
++    }
++    let slice = &inner.units[inner.location..inner.location + needle.len()];
++    let matches = if inner.case_sensitive {
++        slice == needle.as_slice()
++    } else {
++        slice.iter().zip(&needle).all(|(&a, &b)| {
++            let la = if a <= 0x7f { (a as u8).to_ascii_lowercase() as u16 } else { a };
++            let lb = if b <= 0x7f { (b as u8).to_ascii_lowercase() as u16 } else { b };
++            la == lb
++        })
++    };
++    if !matches {
++        inner.location = saved;
++        return false;
++    }
++    let matched = String::from_utf16_lossy(slice);
++    inner.location += needle.len();
++    if !out.is_null() {
++        unsafe { *out = objc::arc::autorelease(crate::string::from_str(&matched)) };
++    }
++    true
++}
++
++unsafe extern "C" fn scanner_dealloc(receiver: Id, _sel: Sel) {
++    let obj = receiver as *mut ScannerObj;
++    unsafe {
++        if !(*obj).inner.is_null() {
++            let inner = Box::from_raw((*obj).inner);
++            (*obj).inner = std::ptr::null_mut();
++            objc::arc::release(inner.string);
++            objc::arc::release(inner.skip_set);
++        }
++    }
++    objc::arc::finalize(receiver);
++}
++
++// ---------------------------------------------------------------------------
++// NSRegularExpression & NSTextCheckingResult
++// ---------------------------------------------------------------------------
++
++#[repr(C)]
++struct TextCheckingObj {
++    isa: *const c_void,
++    ranges: *mut Vec<NSRange>,
++}
++
++fn text_checking_class() -> &'static objc::class::Class {
++    corefoundation::base::register(
++        c"NSTextCheckingResult",
++        None,
++        std::mem::size_of::<TextCheckingObj>(),
++        false,
++    )
++}
++
++fn new_text_checking_result(ranges: Vec<NSRange>) -> Id {
++    let inst = unsafe { corefoundation::base::allocate::<TextCheckingObj>(text_checking_class()) };
++    unsafe { (*inst).ranges = Box::into_raw(Box::new(ranges)) };
++    objc::arc::autorelease(inst as Id)
++}
++
++unsafe extern "C" fn tcr_range(receiver: Id, _sel: Sel) -> NSRange {
++    let ranges = unsafe { &*(*(receiver as *const TextCheckingObj)).ranges };
++    ranges.first().copied().unwrap_or(NSRange {
++        location: NOT_FOUND,
++        length: 0,
++    })
++}
++
++unsafe extern "C" fn tcr_number_of_ranges(receiver: Id, _sel: Sel) -> usize {
++    let ranges = unsafe { &*(*(receiver as *const TextCheckingObj)).ranges };
++    ranges.len()
++}
++
++unsafe extern "C" fn tcr_range_at_index(receiver: Id, _sel: Sel, idx: usize) -> NSRange {
++    let ranges = unsafe { &*(*(receiver as *const TextCheckingObj)).ranges };
++    ranges.get(idx).copied().unwrap_or(NSRange {
++        location: NOT_FOUND,
++        length: 0,
++    })
++}
++
++unsafe extern "C" fn tcr_dealloc(receiver: Id, _sel: Sel) {
++    let obj = receiver as *mut TextCheckingObj;
++    unsafe {
++        if !(*obj).ranges.is_null() {
++            drop(Box::from_raw((*obj).ranges));
++            (*obj).ranges = std::ptr::null_mut();
++        }
++    }
++    objc::arc::finalize(receiver);
++}
++
++#[repr(C)]
++struct RegexObj {
++    isa: *const c_void,
++    inner: *mut RegexInner,
++}
++
++struct RegexInner {
++    pattern: Id,
++    options: usize,
++    regex: fancy_regex::Regex,
++}
++
++fn regex_class() -> &'static objc::class::Class {
++    corefoundation::base::register(
++        c"NSRegularExpression",
++        None,
++        std::mem::size_of::<RegexObj>(),
++        false,
++    )
++}
++
++fn compile_ns_regex(pattern: &str, options: usize) -> Result<fancy_regex::Regex, fancy_regex::Error> {
++    let mut flags = String::new();
++    if options & (1 << 0) != 0 {
++        flags.push('i'); // NSRegularExpressionCaseInsensitive
++    }
++    if options & (1 << 1) != 0 {
++        flags.push('x'); // AllowCommentsAndWhitespace
++    }
++    if options & (1 << 3) != 0 {
++        flags.push('s'); // DotMatchesLineSeparators
++    }
++    if options & (1 << 4) != 0 {
++        flags.push('m'); // AnchorsMatchLines
++    }
++    let full = if flags.is_empty() {
++        pattern.to_owned()
++    } else {
++        format!("(?{flags}){pattern}")
++    };
++    fancy_regex::Regex::new(&full)
++}
++
++fn utf8_to_utf16_offset(s: &str, byte_idx: usize) -> usize {
++    s[..byte_idx].encode_utf16().count()
++}
++
++fn utf16_range_to_utf8_bounds(s: &str, range: NSRange) -> (usize, usize) {
++    let mut u16_pos = 0usize;
++    let start_u16 = range.location;
++    let end_u16 = start_u16.saturating_add(range.length);
++    let mut start_b = s.len();
++    let mut end_b = s.len();
++    for (b_idx, ch) in s.char_indices() {
++        if u16_pos >= start_u16 && start_b == s.len() {
++            start_b = b_idx;
++        }
++        if u16_pos >= end_u16 && end_b == s.len() {
++            end_b = b_idx;
++            break;
++        }
++        u16_pos += ch.len_utf16();
++    }
++    if start_b == s.len() && start_u16 <= u16_pos {
++        start_b = s.len();
++    }
++    (start_b, end_b.max(start_b))
++}
++
++unsafe extern "C" fn regex_init_pattern(
++    receiver: Id,
++    _sel: Sel,
++    pattern: Id,
++    options: usize,
++    error: *mut Id,
++) -> Id {
++    if receiver.is_null() || pattern.is_null() {
++        objc::arc::release(receiver);
++        return std::ptr::null_mut();
++    }
++    let pat_str = String::from_utf8_lossy(&unsafe { crate::string::bytes(pattern) }).into_owned();
++    let compiled = match compile_ns_regex(&pat_str, options) {
++        Ok(r) => r,
++        Err(_) => {
++            if !error.is_null() {
++                unsafe { *error = std::ptr::null_mut() };
++            }
++            objc::arc::release(receiver);
++            return std::ptr::null_mut();
++        }
++    };
++    let obj = receiver as *mut RegexObj;
++    unsafe {
++        (*obj).inner = Box::into_raw(Box::new(RegexInner {
++            pattern: objc::arc::retain(pattern),
++            options,
++            regex: compiled,
++        }));
++    }
++    receiver
++}
++
++unsafe extern "C" fn regex_with_pattern(
++    class: Id,
++    _sel: Sel,
++    pattern: Id,
++    options: usize,
++    error: *mut Id,
++) -> Id {
++    let cls = unsafe { objc::class::from_ptr(class as *const objc::class::Class) }
++        .unwrap_or_else(regex_class);
++    let inst = objc::object::create_instance(cls, 0);
++    let init = unsafe {
++        regex_init_pattern(
++            inst,
++            objc::sel::get("initWithPattern:options:error:"),
++            pattern,
++            options,
++            error,
++        )
++    };
++    if init.is_null() {
++        return std::ptr::null_mut();
++    }
++    objc::arc::autorelease(init)
++}
++
++unsafe extern "C" fn regex_pattern(receiver: Id, _sel: Sel) -> Id {
++    unsafe { &*(*(receiver as *const RegexObj)).inner }.pattern
++}
++
++unsafe extern "C" fn regex_options(receiver: Id, _sel: Sel) -> usize {
++    unsafe { &*(*(receiver as *const RegexObj)).inner }.options
++}
++
++unsafe extern "C" fn regex_capture_groups(receiver: Id, _sel: Sel) -> usize {
++    unsafe { &*(*(receiver as *const RegexObj)).inner }
++        .regex
++        .captures_len()
++        .saturating_sub(1)
++}
++
++unsafe extern "C" fn regex_replace_matches(
++    receiver: Id,
++    _sel: Sel,
++    string: Id,
++    _options: usize,
++    range: NSRange,
++    template: Id,
++) -> Id {
++    let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) }).into_owned();
++    let templ = String::from_utf8_lossy(&unsafe { crate::string::bytes(template) }).into_owned();
++    let inner = unsafe { &*(*(receiver as *const RegexObj)).inner };
++    let (sb, eb) = utf16_range_to_utf8_bounds(&text, range);
++    let replaced_mid = inner.regex.replace_all(&text[sb..eb], templ.as_str());
++    let mut out = String::with_capacity(text.len());
++    out.push_str(&text[..sb]);
++    out.push_str(&replaced_mid);
++    out.push_str(&text[eb..]);
++    objc::arc::autorelease(crate::string::from_str(&out))
++}
++
++unsafe extern "C" fn regex_matches(
++    receiver: Id,
++    _sel: Sel,
++    string: Id,
++    _options: usize,
++    range: NSRange,
++) -> Id {
++    let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) }).into_owned();
++    let inner = unsafe { &*(*(receiver as *const RegexObj)).inner };
++    let (sb, eb) = utf16_range_to_utf8_bounds(&text, range);
++    let sub = &text[sb..eb];
++    let base_u16 = utf8_to_utf16_offset(&text, sb);
++    let mut results: Vec<*const c_void> = Vec::new();
++    for caps in inner.regex.captures_iter(sub).flatten() {
++        let mut ranges = Vec::with_capacity(caps.len());
++        for i in 0..caps.len() {
++            if let Some(m) = caps.get(i) {
++                let loc = base_u16 + utf8_to_utf16_offset(sub, m.start());
++                let len = sub[m.start()..m.end()].encode_utf16().count();
++                ranges.push(NSRange {
++                    location: loc,
++                    length: len,
++                });
++            } else {
++                ranges.push(NSRange {
++                    location: NOT_FOUND,
++                    length: 0,
++                });
++            }
++        }
++        results.push(new_text_checking_result(ranges) as *const c_void);
++    }
++    let arr = corefoundation::collections::new_array(
++        &results,
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    objc::arc::autorelease(arr as Id)
++}
++
++unsafe extern "C" fn regex_first_match(
++    receiver: Id,
++    sel: Sel,
++    string: Id,
++    options: usize,
++    range: NSRange,
++) -> Id {
++    let arr = unsafe { regex_matches(receiver, sel, string, options, range) };
++    let Some(list) = (unsafe { corefoundation::collections::array(arr as *const c_void) }) else {
++        return std::ptr::null_mut();
++    };
++    list.values
++        .first()
++        .copied()
++        .map_or(std::ptr::null_mut(), |p| p as Id)
++}
++
++unsafe extern "C" fn regex_range_of_first_match(
++    receiver: Id,
++    sel: Sel,
++    string: Id,
++    options: usize,
++    range: NSRange,
++) -> NSRange {
++    let m = unsafe { regex_first_match(receiver, sel, string, options, range) };
++    if m.is_null() {
++        NSRange {
++            location: NOT_FOUND,
++            length: 0,
++        }
++    } else {
++        unsafe { tcr_range(m, objc::sel::get("range")) }
++    }
++}
++
++unsafe extern "C" fn regex_number_of_matches(
++    receiver: Id,
++    sel: Sel,
++    string: Id,
++    options: usize,
++    range: NSRange,
++) -> usize {
++    let arr = unsafe { regex_matches(receiver, sel, string, options, range) };
++    unsafe { corefoundation::collections::array(arr as *const c_void) }
++        .map_or(0, |a| a.values.len())
++}
++
++unsafe extern "C" fn regex_dealloc(receiver: Id, _sel: Sel) {
++    let obj = receiver as *mut RegexObj;
++    unsafe {
++        if !(*obj).inner.is_null() {
++            let inner = Box::from_raw((*obj).inner);
++            (*obj).inner = std::ptr::null_mut();
++            objc::arc::release(inner.pattern);
++        }
++    }
++    objc::arc::finalize(receiver);
++}
++
++// ---------------------------------------------------------------------------
++// NSAssertionHandler
++// ---------------------------------------------------------------------------
++
++unsafe extern "C" fn assertion_current_handler(_class: Id, _sel: Sel) -> Id {
++    static HANDLER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *HANDLER.get_or_init(|| {
++        let cls = corefoundation::base::abstract_class(c"NSAssertionHandler", None);
++        let inst = objc::object::create_instance(cls, 0);
++        objc::arc::retain(inst) as usize
++    }) as Id
++}
++
++unsafe extern "C" fn assertion_handle_method(
++    _receiver: Id,
++    _sel: Sel,
++    _selector: Sel,
++    _object: Id,
++    file: Id,
++    line: isize,
++    desc: Id,
++) {
++    let f = String::from_utf8_lossy(&unsafe { crate::string::bytes(file) }).into_owned();
++    let d = String::from_utf8_lossy(&unsafe { crate::string::bytes(desc) }).into_owned();
++    eprintln!("rosemary: NSAssertionHandler: {f}:{line}: {d}");
++}
++
++unsafe extern "C" fn assertion_handle_function(
++    _receiver: Id,
++    _sel: Sel,
++    func: Id,
++    file: Id,
++    line: isize,
++    desc: Id,
++) {
++    let fn_name = String::from_utf8_lossy(&unsafe { crate::string::bytes(func) }).into_owned();
++    let f = String::from_utf8_lossy(&unsafe { crate::string::bytes(file) }).into_owned();
++    let d = String::from_utf8_lossy(&unsafe { crate::string::bytes(desc) }).into_owned();
++    eprintln!("rosemary: NSAssertionHandler: {fn_name} ({f}:{line}): {d}");
++}
++
++pub(crate) fn install() {
++    let ht = hash_table_class();
++    class_methods!(ht, {
++        "hashTableWithOptions:" => hash_with_options, c"@24@0:8Q16";
++        "weakObjectsHashTable" => hash_weak, c"@16@0:8";
++        "strongObjectsHashTable" => hash_strong, c"@16@0:8";
++    });
++    methods!(ht, {
++        "init" => hash_init, c"@16@0:8";
++        "initWithOptions:capacity:" => hash_init_options_capacity, c"@32@0:8Q16Q24";
++        "addObject:" => hash_add, c"v24@0:8@16";
++        "removeObject:" => hash_remove, c"v24@0:8@16";
++        "removeAllObjects" => hash_remove_all, c"v16@0:8";
++        "member:" => hash_member, c"@24@0:8@16";
++        "containsObject:" => hash_contains, c"B24@0:8@16";
++        "allObjects" => hash_all_objects, c"@16@0:8";
++        "anyObject" => hash_any_object, c"@16@0:8";
++        "count" => hash_count, c"Q16@0:8";
++        "objectEnumerator" => hash_object_enumerator, c"@16@0:8";
++        "setRepresentation" => hash_set_representation, c"@16@0:8";
++        "copyWithZone:" => hash_copy_with_zone, c"@24@0:8^{_NSZone=}16";
++        "countByEnumeratingWithState:objects:count:" => hash_count_by_enumerating,
++            c"Q40@0:8^{?=Q^@^Q[5Q]}16^@24Q32";
++        "dealloc" => hash_dealloc, c"v16@0:8";
++    });
++
++    let mt = map_table_class();
++    class_methods!(mt, {
++        "mapTableWithKeyOptions:valueOptions:" => map_with_options, c"@32@0:8Q16Q24";
++        "weakToStrongObjectsMapTable" => map_weak_to_strong, c"@16@0:8";
++        "strongToWeakObjectsMapTable" => map_strong_to_weak, c"@16@0:8";
++        "weakToWeakObjectsMapTable" => map_weak_to_weak, c"@16@0:8";
++        "strongToStrongObjectsMapTable" => map_strong_to_strong, c"@16@0:8";
++    });
++    methods!(mt, {
++        "init" => map_init, c"@16@0:8";
++        "initWithKeyOptions:valueOptions:capacity:" => map_init_options, c"@40@0:8Q16Q24Q32";
++        "objectForKey:" => map_object_for_key, c"@24@0:8@16";
++        "setObject:forKey:" => map_set_object_for_key, c"v32@0:8@16@24";
++        "removeObjectForKey:" => map_remove_object_for_key, c"v24@0:8@16";
++        "removeAllObjects" => map_remove_all, c"v16@0:8";
++        "count" => map_count, c"Q16@0:8";
++        "keyEnumerator" => map_key_enumerator, c"@16@0:8";
++        "objectEnumerator" => map_object_enumerator, c"@16@0:8";
++        "dictionaryRepresentation" => map_dictionary_representation, c"@16@0:8";
++        "countByEnumeratingWithState:objects:count:" => map_count_by_enumerating,
++            c"Q40@0:8^{?=Q^@^Q[5Q]}16^@24Q32";
++        "dealloc" => map_dealloc, c"v16@0:8";
++    });
++
++    let sc = scanner_class();
++    class_methods!(sc, {
++        "scannerWithString:" => scanner_with_string, c"@24@0:8@16";
++        "localizedScannerWithString:" => scanner_with_string, c"@24@0:8@16";
++    });
++    methods!(sc, {
++        "initWithString:" => scanner_init_with_string, c"@24@0:8@16";
++        "string" => scanner_string, c"@16@0:8";
++        "scanLocation" => scanner_location, c"Q16@0:8";
++        "setScanLocation:" => scanner_set_location, c"v24@0:8Q16";
++        "isAtEnd" => scanner_is_at_end, c"B16@0:8";
++        "charactersToBeSkipped" => scanner_skip_set, c"@16@0:8";
++        "setCharactersToBeSkipped:" => scanner_set_skip_set, c"v24@0:8@16";
++        "caseSensitive" => scanner_case_sensitive, c"B16@0:8";
++        "setCaseSensitive:" => scanner_set_case_sensitive, c"v20@0:8B16";
++        "scanInt:" => scanner_scan_int, c"B24@0:8^i16";
++        "scanInteger:" => scanner_scan_long_long, c"B24@0:8^q16";
++        "scanLongLong:" => scanner_scan_long_long, c"B24@0:8^q16";
++        "scanHexInt:" => scanner_scan_hex_int, c"B24@0:8^I16";
++        "scanHexLongLong:" => scanner_scan_hex_long_long, c"B24@0:8^Q16";
++        "scanDouble:" => scanner_scan_double, c"B24@0:8^d16";
++        "scanFloat:" => scanner_scan_float, c"B24@0:8^f16";
++        "scanString:intoString:" => scanner_scan_string, c"B32@0:8@16^@24";
++        "dealloc" => scanner_dealloc, c"v16@0:8";
++    });
++
++    let tcr = text_checking_class();
++    methods!(tcr, {
++        "range" => tcr_range, c"{_NSRange=QQ}16@0:8";
++        "numberOfRanges" => tcr_number_of_ranges, c"Q16@0:8";
++        "rangeAtIndex:" => tcr_range_at_index, c"{_NSRange=QQ}24@0:8Q16";
++        "dealloc" => tcr_dealloc, c"v16@0:8";
++    });
++
++    let re = regex_class();
++    class_methods!(re, {
++        "regularExpressionWithPattern:options:error:" => regex_with_pattern, c"@40@0:8@16Q24^@32";
++    });
++    methods!(re, {
++        "initWithPattern:options:error:" => regex_init_pattern, c"@40@0:8@16Q24^@32";
++        "pattern" => regex_pattern, c"@16@0:8";
++        "options" => regex_options, c"Q16@0:8";
++        "numberOfCaptureGroups" => regex_capture_groups, c"Q16@0:8";
++        "stringByReplacingMatchesInString:options:range:withTemplate:" => regex_replace_matches,
++            c"@56@0:8@16Q24{_NSRange=QQ}32@48";
++        "matchesInString:options:range:" => regex_matches, c"@48@0:8@16Q24{_NSRange=QQ}32";
++        "firstMatchInString:options:range:" => regex_first_match, c"@48@0:8@16Q24{_NSRange=QQ}32";
++        "rangeOfFirstMatchInString:options:range:" => regex_range_of_first_match,
++            c"{_NSRange=QQ}48@0:8@16Q24{_NSRange=QQ}32";
++        "numberOfMatchesInString:options:range:" => regex_number_of_matches,
++            c"Q48@0:8@16Q24{_NSRange=QQ}32";
++        "dealloc" => regex_dealloc, c"v16@0:8";
++    });
++
++    let ah = corefoundation::base::abstract_class(c"NSAssertionHandler", None);
++    class_methods!(ah, {
++        "currentHandler" => assertion_current_handler, c"@16@0:8";
++    });
++    methods!(ah, {
++        "handleFailureInMethod:object:file:lineNumber:description:" => assertion_handle_method,
++            c"v56@0:8:16@24@32q40@48";
++        "handleFailureInFunction:file:lineNumber:description:" => assertion_handle_function,
++            c"v48@0:8@16@24q32@40";
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn weak_hash_table_clears_deallocated_objects_and_retains_live_ones() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let ht_cls = objc::class::ptr(hash_table_class()) as Id;
++        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send1: unsafe extern "C" fn(Id, Sel, Id) =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let send_count: unsafe extern "C" fn(Id, Sel) -> usize =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++
++        let table = unsafe { send0(ht_cls, objc::sel::get("weakObjectsHashTable")) };
++        let nsobject = objc::class::lookup(c"NSObject").unwrap();
++        let a = objc::object::create_instance(nsobject, 0);
++        let b = objc::object::create_instance(nsobject, 0);
++
++        unsafe {
++            send1(table, objc::sel::get("addObject:"), a);
++            send1(table, objc::sel::get("addObject:"), b);
++            assert_eq!(send_count(table, objc::sel::get("count")), 2);
++            objc::arc::release(a);
++            assert_eq!(send_count(table, objc::sel::get("count")), 1);
++            let all = send0(table, objc::sel::get("allObjects"));
++            let arr = corefoundation::collections::array(all as *const c_void).unwrap();
++            assert_eq!(arr.values.len(), 1);
++            assert_eq!(arr.values[0] as Id, b);
++        }
++
++        objc::arc::release(b);
++        objc::arc::pool_pop(pool);
++    }
++
++    #[test]
++    fn scanner_and_regex_parse_hex_and_replace_matches() {
++        crate::bootstrap();
++        let pool = objc::arc::pool_push();
++        let sc_cls = objc::class::ptr(scanner_class()) as Id;
++        let send_str: unsafe extern "C" fn(Id, Sel, Id) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let scan_hex: unsafe extern "C" fn(Id, Sel, *mut u32) -> bool =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++
++        let hex_str = objc::arc::autorelease(crate::string::from_str("  0xFF00AA"));
++        let scanner = unsafe { send_str(sc_cls, objc::sel::get("scannerWithString:"), hex_str) };
++        let mut color = 0u32;
++        assert!(unsafe { scan_hex(scanner, objc::sel::get("scanHexInt:"), &mut color) });
++        assert_eq!(color, 0xFF00AA);
++
++        let re_cls = objc::class::ptr(regex_class()) as Id;
++        let make_re: unsafe extern "C" fn(Id, Sel, Id, usize, *mut Id) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let replace: unsafe extern "C" fn(Id, Sel, Id, usize, NSRange, Id) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let pat = objc::arc::autorelease(crate::string::from_str("[0-9]+"));
++        let re = unsafe {
++            make_re(
++                re_cls,
++                objc::sel::get("regularExpressionWithPattern:options:error:"),
++                pat,
++                0,
++                std::ptr::null_mut(),
++            )
++        };
++        assert!(!re.is_null());
++        let src = objc::arc::autorelease(crate::string::from_str("v123x456"));
++        let tpl = objc::arc::autorelease(crate::string::from_str("#"));
++        let out = unsafe {
++            replace(
++                re,
++                objc::sel::get("stringByReplacingMatchesInString:options:range:withTemplate:"),
++                src,
++                0,
++                NSRange {
++                    location: 0,
++                    length: 8,
++                },
++                tpl,
++            )
++        };
++        assert_eq!(
++            String::from_utf8_lossy(&unsafe { crate::string::bytes(out) }),
++            "v#x#"
++        );
++        objc::arc::pool_pop(pool);
++    }
++}
 diff --git a/crates/foundation/src/timer.rs b/crates/foundation/src/timer.rs
 index 17e80c09..1e72ee19 100644
 --- a/crates/foundation/src/timer.rs
