@@ -1,4 +1,4 @@
-# Maintainer: Cutmary contributors <https://github.com/oriilol/cutmary>
+# Maintainer: Clio <https://github.com/oriilol>
 #
 # Builds the Cutmary launcher from the main branch. CapCut itself is not
 # packaged: the launcher downloads the official macOS DMG on first run.

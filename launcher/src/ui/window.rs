@@ -93,7 +93,7 @@ fn show_about(window: &adw::ApplicationWindow) {
         .application_name("Cutmary")
         .application_icon(APP_ID)
         .version(VERSION)
-        .developer_name("Cutmary contributors")
+        .developer_name("Clio")
         .license_type(gtk::License::MitX11)
         .website(format!("https://github.com/{REPOSITORY}"))
         .issue_url(format!("https://github.com/{REPOSITORY}/issues"))
