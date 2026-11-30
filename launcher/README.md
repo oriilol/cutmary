@@ -22,6 +22,9 @@ ByteDance's CDN and prepares it locally.
   reuses the session's Rosemary binary, prefix and bundle and leaves the
   login URL out of the launcher log.
 - **Show Logs** opens a live viewer for `latest.log`, with Copy and Open Logs Folder buttons.
+- If CapCut exits with an error, Cutmary opens or restores its window, shows
+  the exit status and offers **Show Logs**. The session log retains the output
+  from Rosemary.
 - Before every launch, while no CapCut instance is running, the 0-byte
   `*.locked` markers that a crashed CapCut leaves in
   `com.lveditor.draft/<draft>/` are removed and logged. Without this, those
@@ -137,18 +140,16 @@ assets/             app icons, symbolic icons, stylesheet (compiled into a GReso
 - **Arch**. Run `makepkg -si` in `packaging/aur` to build the launcher recipe.
   Install a patched `rosemary` on PATH or select its executable under
   **Settings → Runtime (Rosemary)**.
-- **Flatpak**. The bundle needs the GNOME 50 runtime. Put the Cutmary-patched
-  `rosemary` and `xdg-mime` on the host PATH so Cutmary can start Rosemary
-  and register its exported desktop entry. [Flatpak manifest](../packaging/flatpak/org.cutmary.Cutmary.yml)
+- **Flatpak**. The bundle needs the GNOME 50 runtime and includes patched
+  Rosemary and 7-Zip. Cutmary runs the included Rosemary on the host through
+  `flatpak-spawn` and uses host `xdg-mime` to register the exported desktop
+  entry. [Flatpak manifest](../packaging/flatpak/org.cutmary.Cutmary.yml)
 
 To build the Flatpak bundle from the repository root, install Flatpak Builder,
 `org.gnome.Sdk//50` and `org.freedesktop.Sdk.Extension.rust-stable//25.08`.
+Use a patched Rosemary built for the host systems you want to support.
 
 ```sh
-mkdir -p work dist
-nice -n 19 ionice -c 3 flatpak-builder --user --jobs=2 --default-branch=stable \
-  --state-dir=work/flatpak-state --repo=work/flatpak-repo work/flatpak-build \
-  packaging/flatpak/org.cutmary.Cutmary.yml
-flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-  work/flatpak-repo dist/Cutmary-0.1.0-x86_64.flatpak org.cutmary.Cutmary stable
+ROSEMARY_BIN="$PWD/work/rosemary-src/target/release/rosemary" \
+  ./packaging/flatpak/build-flatpak.sh
 ```

@@ -609,15 +609,23 @@ impl Controller {
             let _ = std::fs::remove_file(this.session_pid_file());
             this.set_activity(Activity::Idle);
             let Some(ended) = ended else { return };
-            this.log.info(format!("CapCut exited ({})", ended.summary));
-            if !stopping && !ended.success {
-                this.toast_error(&format!("CapCut exited unexpectedly ({})", ended.summary));
-            }
+            let unexpected = ended.unexpected(stopping);
+            let exit_message = if unexpected {
+                format!("CapCut exited unexpectedly ({})", ended.summary)
+            } else {
+                format!("CapCut exited ({})", ended.summary)
+            };
+            this.log.info(&exit_message);
             if let Some(window) = this.window() {
                 window.set_hide_on_close(false);
-                if !window.is_visible() {
+                if unexpected {
+                    window.present();
+                } else if !window.is_visible() {
                     window.close();
                 }
+            }
+            if unexpected {
+                this.toast_error(&exit_message);
             }
         });
     }
@@ -719,6 +727,12 @@ struct SessionEnded {
     success: bool,
 }
 
+impl SessionEnded {
+    fn unexpected(&self, user_stopped: bool) -> bool {
+        !self.success && !user_stopped
+    }
+}
+
 /// Runs `work` on a thread and hands its result to `done` on the main loop.
 pub fn run_in_background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(T) + 'static) {
     let (tx, rx) = async_channel::bounded(1);
@@ -730,4 +744,18 @@ pub fn run_in_background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 's
             done(value);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsuccessful_runtime_exit_warns_unless_the_user_stopped_it() {
+        let failed = SessionEnded { summary: "signal: 11".into(), success: false };
+        assert!(failed.unexpected(false));
+        assert!(!failed.unexpected(true));
+        let successful = SessionEnded { summary: "exit status: 0".into(), success: true };
+        assert!(!successful.unexpected(false));
+    }
 }

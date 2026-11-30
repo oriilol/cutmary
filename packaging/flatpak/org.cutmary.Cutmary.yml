@@ -1,17 +1,8 @@
 # Flatpak manifest for the Cutmary launcher.
 #
-# Local build (from the repository root):
-#   python3 packaging/flatpak/generate-cargo-sources.py launcher/Cargo.lock \
-#       > packaging/flatpak/cargo-sources.json
-#   flatpak-builder --user --install --force-clean build-flatpak \
-#       packaging/flatpak/org.cutmary.Cutmary.yml
-#
-# Rosemary is not bundled: Cutmary runs the host's `rosemary` through
-# `flatpak-spawn --host` (hence org.freedesktop.Flatpak), so CapCut runs as a
-# normal host process with Rosemary's own GPU, audio and window access. Put a
-# Cutmary-patched 'rosemary' on the host PATH and install 'xdg-mime' (xdg-utils)
-# on the host so Cutmary can register the exported desktop entry for OAuth.
-# A Flatpak-bundled Rosemary at /app/bin/rosemary would be picked up first.
+# Build with build-flatpak.sh to stage the patched Rosemary and its license.
+# Rosemary runs on the host from the installed Flatpak deployment, keeping
+# the host GPU, audio and window access used by CapCut.
 id: org.cutmary.Cutmary
 runtime: org.gnome.Platform
 runtime-version: '50'
@@ -25,7 +16,7 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
-  # Launch the host's Rosemary runtime.
+  # Launch the bundled Rosemary outside the Flatpak through the host portal.
   - --talk-name=org.freedesktop.Flatpak
   # Rosemary prefixes (including CapCut projects) live on the host.
   - --filesystem=~/.local/share/rosemary:create
@@ -70,4 +61,14 @@ modules:
           - work
           - build-flatpak
           - .flatpak-builder
+          - packaging/flatpak/rosemary-bundle
       - cargo-sources.json
+
+  - name: rosemary-runtime
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 rosemary /app/libexec/cutmary/rosemary
+      - install -Dm644 LICENSE /app/share/licenses/rosemary/LICENSE
+    sources:
+      - type: dir
+        path: rosemary-bundle

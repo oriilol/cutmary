@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use gtk::glib;
+
 use crate::config::{Config, RunnerChoice};
 use crate::logging::Log;
 use crate::util;
@@ -30,6 +32,8 @@ pub enum RunnerSource {
     Custom,
     /// Inside a Flatpak, run the host's `rosemary` through `flatpak-spawn --host`.
     Host,
+    /// Run the Flatpak's own copy from its on-disk deployment, on the host.
+    BundledHost,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +46,7 @@ impl ResolvedRunner {
     pub fn describe(&self) -> String {
         match self.source {
             RunnerSource::Host => "Host rosemary (via flatpak-spawn)".to_owned(),
+            RunnerSource::BundledHost => "Bundled Rosemary (via flatpak-spawn)".to_owned(),
             _ => self.program.display().to_string(),
         }
     }
@@ -54,6 +59,7 @@ pub struct RunnerEnv {
     pub path_var: Option<OsString>,
     pub home: PathBuf,
     pub in_flatpak: bool,
+    pub flatpak_app_path: Option<PathBuf>,
 }
 
 impl RunnerEnv {
@@ -63,21 +69,28 @@ impl RunnerEnv {
             path_var: std::env::var_os("PATH"),
             home: home.to_path_buf(),
             in_flatpak,
+            flatpak_app_path: in_flatpak.then(|| flatpak_app_path(Path::new("/.flatpak-info"))).flatten(),
         }
     }
 
-    fn bundled(&self) -> Option<PathBuf> {
+    fn bundled(&self) -> Option<ResolvedRunner> {
         let dir = self.exe_dir.as_ref()?;
         let shared_bin = dir == Path::new("/usr/bin")
             || dir == Path::new("/usr/local/bin")
             || dir == &self.home.join(".local/bin")
             || dir == &self.home.join(".cargo/bin");
         let sibling = (!shared_bin).then(|| dir.join(ROSEMARY));
-        sibling
+        let program = sibling
             .into_iter()
             .chain([dir.join("../lib/cutmary").join(ROSEMARY), dir.join("../libexec/cutmary").join(ROSEMARY)])
             .map(|p| util::normalize_lexically(&p))
-            .find(|p| util::is_executable(p))
+            .find(|p| util::is_executable(p))?;
+        if self.in_flatpak {
+            let program = flatpak_host_program(&program, self.flatpak_app_path.as_deref()?)?;
+            Some(ResolvedRunner { program, source: RunnerSource::BundledHost })
+        } else {
+            Some(ResolvedRunner { program, source: RunnerSource::Bundled })
+        }
     }
 
     fn system(&self) -> Option<PathBuf> {
@@ -89,6 +102,17 @@ impl RunnerEnv {
     }
 }
 
+fn flatpak_app_path(metadata: &Path) -> Option<PathBuf> {
+    let info = glib::KeyFile::new();
+    info.load_from_file(metadata, glib::KeyFileFlags::NONE).ok()?;
+    let path = PathBuf::from(info.string("Instance", "app-path").ok()?.as_str());
+    path.is_absolute().then_some(path)
+}
+
+fn flatpak_host_program(program: &Path, deployment: &Path) -> Option<PathBuf> {
+    Some(deployment.join(program.strip_prefix("/app").ok()?))
+}
+
 pub fn resolve_runner(config: &Config, env: &RunnerEnv) -> Result<ResolvedRunner, String> {
     let found = |program, source| Ok(ResolvedRunner { program, source });
     match config.runtime.runner {
@@ -97,13 +121,10 @@ pub fn resolve_runner(config: &Config, env: &RunnerEnv) -> Result<ResolvedRunner
             Some(path) => Err(format!("custom runner {} is not an executable file", path.display())),
             None => Err("no custom Rosemary binary selected".to_owned()),
         },
-        RunnerChoice::Bundled => match env.bundled() {
-            Some(path) => found(path, RunnerSource::Bundled),
-            None => Err("this Cutmary build does not bundle Rosemary".to_owned()),
-        },
+        RunnerChoice::Bundled => env.bundled().ok_or_else(|| "this Cutmary build does not bundle Rosemary".to_owned()),
         RunnerChoice::Auto => {
-            if let Some(path) = env.bundled() {
-                found(path, RunnerSource::Bundled)
+            if let Some(runner) = env.bundled() {
+                Ok(runner)
             } else if let Some(path) = env.system() {
                 found(path, RunnerSource::System)
             } else if env.in_flatpak {
@@ -269,7 +290,7 @@ pub fn rosemary_env(config: &Config, prefix: &Path, wayland: bool) -> Result<Vec
 /// (which does not forward the environment) when Rosemary lives on the host.
 fn wrap(runner: &ResolvedRunner, args: Vec<OsString>, env: Vec<(String, String)>) -> LaunchSpec {
     match runner.source {
-        RunnerSource::Host => {
+        RunnerSource::Host | RunnerSource::BundledHost => {
             let mut wrapped: Vec<OsString> = vec!["--host".into(), "--watch-bus".into()];
             wrapped.extend(env.iter().map(|(k, v)| OsString::from(format!("--env={k}={v}"))));
             wrapped.push(runner.program.clone().into_os_string());
@@ -615,6 +636,34 @@ mod tests {
     }
 
     #[test]
+    fn bundled_flatpak_runner_uses_its_deployed_host_path_for_launch_and_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = dir.path().join(".flatpak-info");
+        fs::write(&metadata, "[Instance]\napp-path=/host/flatpak/revision/files\n").unwrap();
+        let deployment = flatpak_app_path(&metadata).unwrap();
+        let program = flatpak_host_program(Path::new("/app/libexec/cutmary/rosemary"), &deployment).unwrap();
+        assert_eq!(program, Path::new("/host/flatpak/revision/files/libexec/cutmary/rosemary"));
+        assert!(flatpak_host_program(Path::new("/usr/bin/rosemary"), &deployment).is_none());
+        let runner = ResolvedRunner { program, source: RunnerSource::BundledHost };
+        let target =
+            LaunchTarget::new(runner.clone(), &Config::default(), Path::new("/p"), "/CapCut.app".into(), true).unwrap();
+        for spec in [target.launch_spec(), target.callback_spec("capcut://test")] {
+            assert_eq!(spec.program, Path::new("flatpak-spawn"));
+            assert!(spec.args.contains(&runner.program.clone().into_os_string()));
+            assert!(spec.args.contains(&"--env=ROSEMARY_PREFIX=/p".into()));
+        }
+    }
+
+    #[test]
+    fn flatpak_rejects_missing_or_relative_deployment_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = dir.path().join(".flatpak-info");
+        assert_eq!(flatpak_app_path(&metadata), None);
+        fs::write(&metadata, "[Instance]\napp-path=relative/files\n").unwrap();
+        assert_eq!(flatpak_app_path(&metadata), None);
+    }
+
+    #[test]
     fn prefix_commands() {
         let spec = prefix_spec(&runner(), PrefixAction::Repair, Path::new("/p"));
         assert_eq!(args(&spec), ["prefix", "repair", "/p"]);
@@ -639,6 +688,7 @@ mod tests {
             path_var: Some(d.join("usr/bin").into_os_string()),
             home: d.join("home"),
             in_flatpak: false,
+            flatpak_app_path: None,
         };
         let mut config = Config::default();
         assert!(resolve_runner(&config, &env).is_err());
@@ -712,6 +762,24 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let text = fs::read_to_string(log.path()).unwrap();
         assert!(text.contains("out-ok") && text.contains("err"), "{text}");
+    }
+
+    #[test]
+    fn session_reports_a_crash_signal_and_keeps_stderr_in_the_log() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::open(dir.path().join("latest.log"));
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "ulimit -c 0; echo crash-diagnostic >&2; kill -SEGV $$".into()],
+            env: vec![],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = Session::start(&spec, &log, move |status| tx.send(status.unwrap()).unwrap()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap().signal(), Some(libc::SIGSEGV));
+        assert!(!session.is_running());
+        assert_eq!(fs::read_to_string(log.path()).unwrap(), "crash-diagnostic\n");
     }
 
     #[test]

@@ -6,7 +6,7 @@ Cutmary is a Linux launcher for the macOS version of CapCut. It runs the app’s
 
 ## Get the launcher
 
-The x86_64 AppImage packages Cutmary, patched Rosemary and 7-Zip. Cutmary installs CapCut locally from its official DMG. The Arch recipe and Flatpak manifest use a patched Rosemary installed separately. [GitHub Releases](https://github.com/oriilol/cutmary/releases) · [Flatpak manifest](packaging/flatpak/org.cutmary.Cutmary.yml) · [Arch PKGBUILD](packaging/aur/PKGBUILD)
+The x86_64 AppImage and Flatpak package Cutmary, patched Rosemary and 7-Zip. Cutmary installs CapCut locally from its official DMG. The Arch package uses a patched Rosemary installed separately. [GitHub Releases](https://github.com/oriilol/cutmary/releases) · [Flatpak manifest](packaging/flatpak/org.cutmary.Cutmary.yml) · [Arch PKGBUILD](packaging/aur/PKGBUILD)
 
 ### Try the AppImage
 
@@ -19,7 +19,7 @@ Keep the file at a stable path, make it executable and open it. The host needs G
 
 ### Try the Flatpak or Arch package
 
-Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.1.0-x86_64.flatpak`. It uses the GNOME 50 runtime and includes 7-Zip. Put patched `rosemary` and `xdg-mime` on the host PATH before launching CapCut.
+Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.1.0-x86_64.flatpak`. It uses the GNOME 50 runtime. Cutmary starts the included Rosemary on the host, which provides glibc 2.39 or newer and the graphics and media libraries. Browser sign-in uses `xdg-mime` from the host's `xdg-utils` package.
 
 Install the Arch package with `sudo pacman -U ./cutmary-git-*.pkg.tar.zst`. Select the patched Rosemary executable in **Settings → Runtime (Rosemary)** or put it on PATH.
 
