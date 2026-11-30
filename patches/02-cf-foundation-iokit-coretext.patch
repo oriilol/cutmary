@@ -386,6 +386,178 @@ index 5613a609..361fb926 100644
          "CFArrayContainsValue" => api::CFArrayContainsValue,
          "CFArrayAppendArray" => api::CFArrayAppendArray,
          "CFRunLoopRemoveSource" => api::CFRunLoopRemoveSource,
+diff --git a/crates/corefoundation/src/runloop.rs b/crates/corefoundation/src/runloop.rs
+index bd2576f6..24e6d52e 100644
+--- a/crates/corefoundation/src/runloop.rs
++++ b/crates/corefoundation/src/runloop.rs
+@@ -2,7 +2,7 @@ use std::any::TypeId;
+ use std::collections::BTreeMap;
+ use std::ffi::c_void;
+ use std::sync::atomic::{AtomicBool, Ordering};
+-use std::sync::{Arc, Condvar, Mutex};
++use std::sync::{Arc, Condvar, Mutex, Weak};
+ use std::time::{Duration, Instant};
+ 
+ use crate::base::CFTypeRef;
+@@ -76,6 +76,10 @@ pub struct Timer {
+     callback: Option<TimerCallback>,
+     info: usize,
+     valid: AtomicBool,
++    /// Run loops this timer is scheduled on, so [`Timer::set_next`] can wake
++    /// a loop sleeping past the new deadline (as `CFRunLoopTimerSetNextFireDate`
++    /// does on macOS).
++    loops: Mutex<Vec<Weak<RunLoop>>>,
+ }
+ 
+ // SAFETY: as [`Source`].
+@@ -105,9 +109,47 @@ impl Timer {
+     /// Move the next fire date, as `CFRunLoopTimerSetNextFireDate` does.
+     ///
+     /// A deadline already past fires on the next turn of the loop rather than
+-    /// being refused: that is what a caller asking for "now" means.
++    /// being refused: that is what a caller asking for "now" means. Any run
++    /// loop holding this timer is woken so a thread parked until a distant
++    /// previous deadline re-evaluates its sleep immediately.
+     pub fn set_next(&self, when: Instant) {
+         *self.next.lock().unwrap_or_else(|e| e.into_inner()) = when;
++        if !self.is_valid() {
++            return;
++        }
++        let targets: Vec<Arc<RunLoop>> = {
++            let mut loops = self.loops.lock().unwrap_or_else(|e| e.into_inner());
++            let mut live = Vec::with_capacity(loops.len());
++            loops.retain(|weak| match weak.upgrade() {
++                Some(loop_) => {
++                    live.push(loop_);
++                    true
++                }
++                None => false,
++            });
++            live
++        };
++        for loop_ in targets {
++            loop_.wake();
++        }
++    }
++
++    fn attach(&self, loop_: &Arc<RunLoop>) {
++        let weak = Arc::downgrade(loop_);
++        let mut loops = self.loops.lock().unwrap_or_else(|e| e.into_inner());
++        loops.retain(|entry| entry.strong_count() > 0);
++        if !loops.iter().any(|entry| entry.ptr_eq(&weak)) {
++            loops.push(weak);
++        }
++    }
++
++    fn detach(&self, loop_: &RunLoop) {
++        let mut loops = self.loops.lock().unwrap_or_else(|e| e.into_inner());
++        loops.retain(|entry| {
++            entry
++                .upgrade()
++                .is_some_and(|l| !std::ptr::eq(Arc::as_ptr(&l), loop_))
++        });
+     }
+ 
+     /// When this timer is next due, or `None` if it never is.
+@@ -385,7 +427,7 @@ impl RunLoop {
+         })
+     }
+ 
+-    pub fn add_timer(&self, timer: &Arc<Timer>, mode: &str) {
++    pub fn add_timer(self: &Arc<Self>, timer: &Arc<Timer>, mode: &str) {
+         self.note_common(mode, |common| {
+             if !common.timers.iter().any(|t| Arc::ptr_eq(t, timer)) {
+                 common.timers.push(Arc::clone(timer));
+@@ -398,6 +440,7 @@ impl RunLoop {
+                 entry.timers.push(Arc::clone(timer));
+             }
+         }
++        timer.attach(self);
+         self.wake();
+     }
+ 
+@@ -411,6 +454,15 @@ impl RunLoop {
+                 entry.timers.retain(|t| !Arc::ptr_eq(t, timer));
+             }
+         }
++        let still_attached = {
++            let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
++            modes
++                .values()
++                .any(|entry| entry.timers.iter().any(|t| Arc::ptr_eq(t, timer)))
++        };
++        if !still_attached {
++            timer.detach(self);
++        }
+     }
+ 
+     pub fn add_observer(&self, observer: &Arc<Observer>, mode: &str) {
+@@ -459,7 +511,7 @@ impl RunLoop {
+     /// the alias: AppKit makes its modal and tracking modes common after a toolkit
+     /// may have scheduled its timers and sources, and those still have to fire
+     /// while a modal session runs.
+-    pub fn add_common_mode(&self, mode: &str) {
++    pub fn add_common_mode(self: &Arc<Self>, mode: &str) {
+         if mode == COMMON_MODES {
+             return;
+         }
+@@ -802,6 +854,7 @@ pub fn new_timer(
+         callback,
+         info,
+         valid: AtomicBool::new(true),
++        loops: Mutex::new(Vec::new()),
+     });
+     note(Arc::as_ptr(&timer));
+     timer
+@@ -1272,4 +1325,48 @@ mod tests {
+         loop_.run_in_mode(DEFAULT_MODE, 0.01, true);
+         assert!(SEEN.with(|s| s.get()) > 0);
+     }
++
++    /// `fml::MessageLoopDarwin` keeps a single repeating timer parked in the
++    /// distant future and reschedules it via `CFRunLoopTimerSetNextFireDate`
++    /// without calling `CFRunLoopWakeUp`. Moving the fire date earlier must
++    /// wake a loop already asleep in `run_in_mode`.
++    #[test]
++    fn rescheduling_a_distant_timer_wakes_a_waiting_run_loop() {
++        static FIRED: AtomicBool = AtomicBool::new(false);
++        unsafe extern "C" fn on_timer(_: CFTypeRef, info: *mut c_void) {
++            FIRED.store(true, Ordering::Release);
++            let loop_ = unsafe { &*(info as *const RunLoop) };
++            loop_.stop();
++        }
++        FIRED.store(false, Ordering::Release);
++        let loop_ = Arc::new(RunLoop::new());
++        let timer = new_timer(
++            Duration::from_secs(3600),
++            Some(Duration::from_secs(3600)),
++            Some(on_timer),
++            Arc::as_ptr(&loop_) as usize,
++        );
++        loop_.add_timer(&timer, DEFAULT_MODE);
++
++        let runner = Arc::clone(&loop_);
++        let handle = std::thread::spawn(move || {
++            runner.run_in_mode(DEFAULT_MODE, 60.0, true);
++        });
++
++        let wait_deadline = Instant::now() + Duration::from_secs(2);
++        while !loop_.is_waiting() && Instant::now() < wait_deadline {
++            std::thread::sleep(Duration::from_millis(2));
++        }
++        assert!(loop_.is_waiting(), "worker loop never entered wait state");
++
++        let started = Instant::now();
++        timer.set_next(started + Duration::from_millis(15));
++        handle.join().expect("worker thread panicked");
++
++        assert!(FIRED.load(Ordering::Acquire), "rescheduled timer never fired");
++        assert!(
++            started.elapsed() < Duration::from_secs(2),
++            "loop did not wake promptly after Timer::set_next"
++        );
++    }
+ }
 diff --git a/crates/corefoundation/src/string.rs b/crates/corefoundation/src/string.rs
 index 22c1a9cf..11d9e489 100644
 --- a/crates/corefoundation/src/string.rs
@@ -6543,7 +6715,7 @@ index 00000000..f7928cdb
 +    }
 +}
 diff --git a/crates/foundation/src/timer.rs b/crates/foundation/src/timer.rs
-index 17e80c09..1e72ee19 100644
+index 17e80c09..f4644fb7 100644
 --- a/crates/foundation/src/timer.rs
 +++ b/crates/foundation/src/timer.rs
 @@ -287,13 +287,13 @@ fn make(
@@ -6559,7 +6731,7 @@ index 17e80c09..1e72ee19 100644
 -/// Schedule an already-built timer on the main run loop.
 -fn add_to_main_loop(object: Id) {
 +/// Schedule an already-built timer on `target_loop` in `mode`.
-+fn add_to_loop(object: Id, target_loop: &corefoundation::runloop::RunLoop, mode: &str) {
++fn add_to_loop(object: Id, target_loop: &Arc<corefoundation::runloop::RunLoop>, mode: &str) {
      let timer = timer_of(object);
      if !timer.timer.is_null() {
          return;
@@ -6667,7 +6839,7 @@ index 17e80c09..1e72ee19 100644
 +        .unwrap_or_else(|_| make_ns_run_loop(class, corefoundation::runloop::current())) as Id
 +}
 +
-+fn run_loop_of(receiver: Id) -> Arc<corefoundation::runloop::RunLoop> {
++pub fn run_loop_of(receiver: Id) -> Arc<corefoundation::runloop::RunLoop> {
 +    if receiver.is_null() {
 +        return corefoundation::runloop::current();
 +    }
@@ -6691,7 +6863,7 @@ index 17e80c09..1e72ee19 100644
 +    unsafe { corefoundation::api::CFRunLoopGetCurrent() }
 +}
 +
-+fn mode_name(mode: Id) -> String {
++pub fn mode_name(mode: Id) -> String {
 +    if mode.is_null() {
 +        return corefoundation::runloop::DEFAULT_MODE.to_string();
 +    }

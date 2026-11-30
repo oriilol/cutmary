@@ -376,10 +376,14 @@ Verificado en vivo en CachyOS x86_64 (KDE Plasma Wayland 2560×1440 @ 1.25×, RT
    - **Verificado en vivo por el usuario**: la ventana **Sign in** de CEF renderiza nítida, abre el login OAuth en el navegador, recibe el callback `capcut://` y **inicia sesión con cuenta Pro (`Orii 966`, Spaces, Project sync)**.
    - **Skia/Flutter MSL** (`crates/metal_translate`): shaders MSL de Lynx/Skia ya traducen con 0 errores.
 
-**Pendiente (último frente abierto)**:
-- **Ventana Pro (`Subscription Service`)**:
-  1. Abre en blanco (o con overlay `Loading...` de ancho ~0 en `(0, 0)` por viewport `0×0` de `LynxView` / `setFrame:`).
-  2. Al cerrar la ventana Pro se produce `SIGABRT` (`exit 134`): `rosemary: objc: unrecognized selector sent to instance of nil: setRenderPipelineState:` (codificador Metal destruido o receptor nulo/liberado durante el teardown de la ventana).
+5. **Ventana Pro (`Subscription Service`) — Lynx/Clay/Skia (`patches/02`, `patches/04`)**:
+   - **Causa raíz #1 (`crates/appkit/src/displaylink.rs`, `crates/foundation/src/timer.rs`)**: `-[CADisplayLink addToRunLoop:forMode:]` ignoraba los parámetros `runLoop` y `mode` y siempre agendaba el timer en `corefoundation::runloop::main()`. `libLynx.dylib` (`VSyncWaiterDarwin`) añade su `CADisplayLink` a `[NSRunLoop currentRunLoop]` desde el hilo `lynx.clay.raster`; al dispararse `onDisplayLink:` en `CrBrowserMain`, ambos hilos accedían a la vez al mismo `GrDirectContext` (`GrMtlGpu`) de Skia, provocando errores `GrMtlCommandBuffer: tried to create MTLRenderCommandEncoder/MTLBlitCommandEncoder while in bad state`, renderizado en blanco y crashes al abrir/cerrar (`unrecognized selector sent to instance of nil: setRenderPipelineState:`, `SIGSEGV` en `end_encoding` / `GrGpuResource::release`). Corregido haciendo que `CADisplayLink` respete el `NSRunLoop` y el modo solicitados (incluidos `removeFromRunLoop:forMode:`, `reschedule` e `invalidate` seguros entre hilos). Test `add_to_run_loop_fires_on_the_requested_worker_thread` (7/7 en `appkit::displaylink`).
+   - **Causa raíz #2 (`crates/corefoundation/src/runloop.rs`)**: `Timer::set_next` (`CFRunLoopTimerSetNextFireDate`) no despertaba los `CFRunLoop` dormidos en `CFRunLoopRunInMode`; `fml::MessageLoopDarwin::WakeUp` reprograma su timer lejano sin llamar a `CFRunLoopWakeUp` para tareas diferidas. Ahora `Timer` mantiene referencias débiles a los `RunLoop` en los que está registrado y los despierta en `set_next`. Test `rescheduling_a_distant_timer_wakes_a_waiting_run_loop` (16/16 en `corefoundation::runloop`).
+   - **Verificado en vivo por el usuario**: la ventana **Pro (`Subscription Service`)** abre, renderiza y cierra limpia con **0** errores de `GrMtlCommandBuffer` y sin crashear.
+
+**Estado general**:
+- Todos los flujos principales de CapCut 9.8.0.4799 en Linux están **verificados en vivo** (arranque, Home, editor, importación de fotos/vídeos, texto SDF, efectos, reproducción de Library, menús/popups en Wayland, exportación H.264 MP4, inicio de sesión CEF + OAuth `capcut://` con cuenta Pro, y ventana Pro/Subscription Service).
+- **Siguiente paso**: preparar el launcher GTK4 (`launcher/`), registro automático del esquema `capcut://` (`x-scheme-handler/capcut`), empaquetado (AppImage con Rosemary parcheado / Flatpak / AUR) y primeras builds públicas en GitHub Releases.
 
 
 

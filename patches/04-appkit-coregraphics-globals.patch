@@ -4178,6 +4178,431 @@ index c5c2aca0..bf74ffb7 100644
 +        objc::arc::release(text);
 +    }
 +}
+diff --git a/crates/appkit/src/displaylink.rs b/crates/appkit/src/displaylink.rs
+index 65650f0c..7d5e96a5 100644
+--- a/crates/appkit/src/displaylink.rs
++++ b/crates/appkit/src/displaylink.rs
+@@ -1,25 +1,32 @@
+ use std::ffi::c_void;
+-use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
+ 
++use corefoundation::runloop::{RunLoop, Timer};
+ use objc::object::Id;
+ use objc::sel::Sel;
+ 
+ use crate::define::{class_methods, methods};
+ 
++struct ScheduleState {
++    timer: Option<Arc<Timer>>,
++    registrations: Vec<(Arc<RunLoop>, String)>,
++}
++
+ #[repr(C)]
+ pub struct DisplayLink {
+     isa: *const c_void,
+     target: Id,
+     selector: Sel,
+     display: usize,
+-    timer: *const c_void,
++    schedule: *mut Mutex<ScheduleState>,
+     timestamp: f64,
+     target_timestamp: f64,
+     frame_interval: isize,
+     preferred_fps: isize,
+     range: FrameRateRange,
+-    paused: u8,
+-    invalidated: u8,
++    paused: AtomicBool,
++    invalidated: AtomicBool,
+ }
+ 
+ /// `CAFrameRateRange`: three `float`s, which AAPCS64 passes and returns in
+@@ -100,15 +107,31 @@ fn refresh_around(when: f64, interval: f64, last: f64) -> (f64, f64) {
+     (shown, shown + interval)
+ }
+ 
++fn schedule_state(link: &DisplayLink) -> &Mutex<ScheduleState> {
++    // SAFETY: allocated in `display_link_with_target` and only freed in `dealloc`.
++    unsafe { &*link.schedule }
++}
++
+ /// One turn of a link: stamp it and send the selector to the target.
+ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
+     let object = info as Id;
+-    let (target, selector, interval) = {
++    let (target, selector, interval, timer) = {
+         let link = link_of(object);
+-        if link.paused != 0 || link.target.is_null() {
++        let guard = schedule_state(link)
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        if link.paused.load(Ordering::Acquire)
++            || link.invalidated.load(Ordering::Acquire)
++            || link.target.is_null()
++        {
+             return;
+         }
+-        (link.target, link.selector, interval_of(link))
++        (
++            objc::arc::retain(link.target),
++            link.selector,
++            interval_of(link),
++            guard.timer.clone(),
++        )
+     };
+     {
+         let link = link_of(object);
+@@ -120,9 +143,7 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
+         // Due again at that refresh, not an interval after whenever the loop
+         // got round to this one: the lateness would otherwise add up, and the
+         // link would run slower than the display it stands for.
+-        if !link.timer.is_null() {
+-            // SAFETY: the `Arc` `schedule` leaked into the object, still held.
+-            let timer = unsafe { &*(link.timer as *const corefoundation::runloop::Timer) };
++        if let Some(timer) = timer {
+             let wait = (next - when).max(0.0);
+             if wait.is_finite() {
+                 timer.set_next(at + std::time::Duration::from_secs_f64(wait));
+@@ -132,6 +153,7 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
+     // SAFETY: a live object this runtime allocated.
+     let method = unsafe { objc::object::class_of(target) }.and_then(|c| c.method(selector));
+     let Some(method) = method else {
++        objc::arc::release(target);
+         // Named rather than silent: a display link that fires into nothing is
+         // a frame loop that does not run.
+         objc::fail!("-[CADisplayLink]: the target does not respond to its selector");
+@@ -143,37 +165,108 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
+         f(target, selector, object);
+     }
+     objc::arc::release(object);
++    objc::arc::release(target);
+ }
+ 
+-/// Put the link on the main loop at its current interval.
+-fn schedule(object: Id) {
++/// Put the link on `run_loop` in `mode` at its current interval.
++fn schedule_on(object: Id, run_loop: Arc<RunLoop>, mode: String) {
+     let link = link_of(object);
+-    if !link.timer.is_null() || link.invalidated != 0 {
++    if link.invalidated.load(Ordering::Acquire) {
+         return;
+     }
+     let interval = std::time::Duration::from_secs_f64(interval_of(link));
+-    let timer =
+-        corefoundation::runloop::new_timer(interval, Some(interval), Some(fire), object as usize);
+-    corefoundation::runloop::main().add_timer(&timer, corefoundation::runloop::DEFAULT_MODE);
+-    // The run loop's own reference, given back by `unschedule`.
+-    objc::arc::retain(object);
+-    link.timer = Arc::into_raw(timer) as *const c_void;
++    let timer = {
++        let mut state = schedule_state(link)
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        if link.invalidated.load(Ordering::Acquire) {
++            return;
++        }
++        if state
++            .registrations
++            .iter()
++            .any(|(l, m)| Arc::ptr_eq(l, &run_loop) && m == &mode)
++        {
++            return;
++        }
++        let timer = match &state.timer {
++            Some(existing) => Arc::clone(existing),
++            None => {
++                // Retain the link before publishing the timer to any run loop:
++                // the loop's reference keeps `object` alive until unscheduled.
++                objc::arc::retain(object);
++                let fresh =
++                    corefoundation::runloop::new_timer(interval, Some(interval), Some(fire), object as usize);
++                state.timer = Some(Arc::clone(&fresh));
++                fresh
++            }
++        };
++        state.registrations.push((Arc::clone(&run_loop), mode.clone()));
++        timer
++    };
++    run_loop.add_timer(&timer, &mode);
++}
++
++/// Put the link on the main loop in the default mode (used by unit tests).
++#[cfg(test)]
++fn schedule(object: Id) {
++    schedule_on(
++        object,
++        corefoundation::runloop::main(),
++        corefoundation::runloop::DEFAULT_MODE.to_string(),
++    );
+ }
+ 
+-/// Take the link off the loop; true if it was on one.
+-fn unschedule(object: Id) -> bool {
++/// Take the link off `run_loop` in `mode`; invalidates its timer once removed
++/// from its last loop/mode registration.
++fn unschedule_from(object: Id, run_loop: &Arc<RunLoop>, mode: &str) {
+     let link = link_of(object);
+-    if link.timer.is_null() {
+-        return false;
++    let (timer, finished) = {
++        let mut state = schedule_state(link)
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        let Some(pos) = state
++            .registrations
++            .iter()
++            .position(|(l, m)| Arc::ptr_eq(l, run_loop) && m == mode)
++        else {
++            return;
++        };
++        state.registrations.remove(pos);
++        if state.registrations.is_empty() {
++            let taken = state.timer.take();
++            (taken.clone(), taken)
++        } else {
++            (state.timer.clone(), None)
++        }
++    };
++    if let Some(timer) = timer {
++        run_loop.remove_timer(&timer, mode);
+     }
+-    // SAFETY: an `Arc` `schedule` leaked into the object, taken back once
+-    // because the pointer is cleared here.
+-    let timer = unsafe { Arc::from_raw(link.timer as *const corefoundation::runloop::Timer) };
+-    link.timer = std::ptr::null();
+-    corefoundation::runloop::main().remove_timer(&timer, corefoundation::runloop::DEFAULT_MODE);
+-    timer.invalidate();
+-    objc::arc::release(object);
+-    true
++    if let Some(timer) = finished {
++        timer.invalidate();
++        objc::arc::release(object);
++    }
++}
++
++/// Take the link off every loop and mode it is registered with, returning those
++/// registrations so `reschedule` can re-attach them on the same loops.
++fn unschedule_all(object: Id) -> Vec<(Arc<RunLoop>, String)> {
++    let link = link_of(object);
++    let (registrations, timer) = {
++        let mut state = schedule_state(link)
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        (std::mem::take(&mut state.registrations), state.timer.take())
++    };
++    if let Some(timer) = timer {
++        for (run_loop, mode) in &registrations {
++            run_loop.remove_timer(&timer, mode);
++        }
++        timer.invalidate();
++        objc::arc::release(object);
++    }
++    registrations
+ }
+ 
+ /// Reschedule only if the interval between calls actually moved. Roblox sets
+@@ -198,8 +291,9 @@ fn reschedule(object: Id) {
+     // across the removal so that a link whose only reference is the run
+     // loop's is not deallocated before being re-scheduled.
+     objc::arc::retain(object);
+-    if unschedule(object) {
+-        schedule(object);
++    let registrations = unschedule_all(object);
++    for (run_loop, mode) in registrations {
++        schedule_on(object, run_loop, mode);
+     }
+     objc::arc::release(object);
+ }
+@@ -231,14 +325,17 @@ unsafe extern "C" fn display_link_with_target(
+         (*object).target = objc::arc::retain(target);
+         (*object).selector = selector;
+         (*object).display = display_of_receiver(receiver) as usize;
+-        (*object).timer = std::ptr::null();
++        (*object).schedule = Box::into_raw(Box::new(Mutex::new(ScheduleState {
++            timer: None,
++            registrations: Vec::new(),
++        })));
+         (*object).timestamp = 0.0;
+         (*object).target_timestamp = 0.0;
+         (*object).frame_interval = 1;
+         (*object).preferred_fps = 0;
+         (*object).range = FrameRateRange::default();
+-        (*object).paused = 0;
+-        (*object).invalidated = 0;
++        (*object).paused = AtomicBool::new(false);
++        (*object).invalidated = AtomicBool::new(false);
+     }
+     objc::arc::autorelease(object as Id)
+ }
+@@ -246,41 +343,58 @@ unsafe extern "C" fn display_link_with_target(
+ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+     // A scheduled link holds a reference of the run loop's, so reaching here
+     // means it is on none.
+-    objc::arc::release(link_of(receiver).target);
++    let link = link_of(receiver);
++    if !link.schedule.is_null() {
++        // SAFETY: allocated in `display_link_with_target`, freed once here.
++        unsafe { drop(Box::from_raw(link.schedule)) };
++        link.schedule = std::ptr::null_mut();
++    }
++    objc::arc::release(link.target);
+     objc::arc::finalize(receiver);
+ }
+ 
+-unsafe extern "C" fn add_to_run_loop(receiver: Id, _sel: Sel, _run_loop: Id, _mode: Id) {
+-    // One loop and one mode in this runtime: see `NSRunLoop`'s `addTimer:`.
+-    schedule(receiver);
++unsafe extern "C" fn add_to_run_loop(receiver: Id, _sel: Sel, run_loop: Id, mode: Id) {
++    let target_loop = foundation::timer::run_loop_of(run_loop);
++    let mode_name = foundation::timer::mode_name(mode);
++    schedule_on(receiver, target_loop, mode_name);
+ }
+ 
+-unsafe extern "C" fn remove_from_run_loop(receiver: Id, _sel: Sel, _run_loop: Id, _mode: Id) {
+-    unschedule(receiver);
++unsafe extern "C" fn remove_from_run_loop(receiver: Id, _sel: Sel, run_loop: Id, mode: Id) {
++    let target_loop = foundation::timer::run_loop_of(run_loop);
++    let mode_name = foundation::timer::mode_name(mode);
++    unschedule_from(receiver, &target_loop, &mode_name);
+ }
+ 
+ /// `-invalidate`: off every loop, and the target released. Not reversible.
+ unsafe extern "C" fn invalidate(receiver: Id, _sel: Sel) {
+     let link = link_of(receiver);
+-    if link.invalidated != 0 {
++    if link.invalidated.swap(true, Ordering::AcqRel) {
+         return;
+     }
+-    link.invalidated = 1;
+     // The loop's reference is what may be keeping `receiver` alive, so take
+     // one of our own across the removal.
+     objc::arc::retain(receiver);
+-    unschedule(receiver);
+-    objc::arc::release(link.target);
+-    link.target = std::ptr::null_mut();
++    unschedule_all(receiver);
++    let old_target = {
++        let state = link.schedule;
++        // SAFETY: allocated in `display_link_with_target`, valid until `dealloc`.
++        let _guard = unsafe { &*state }
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        std::mem::replace(&mut link.target, std::ptr::null_mut())
++    };
++    objc::arc::release(old_target);
+     objc::arc::release(receiver);
+ }
+ 
+ unsafe extern "C" fn is_paused(receiver: Id, _sel: Sel) -> u8 {
+-    link_of(receiver).paused
++    link_of(receiver).paused.load(Ordering::Acquire) as u8
+ }
+ 
+ unsafe extern "C" fn set_paused(receiver: Id, _sel: Sel, paused: u8) {
+-    link_of(receiver).paused = (paused != 0) as u8;
++    link_of(receiver)
++        .paused
++        .store(paused != 0, Ordering::Release);
+ }
+ 
+ unsafe extern "C" fn timestamp(receiver: Id, _sel: Sel) -> f64 {
+@@ -548,10 +662,93 @@ mod tests {
+             unsafe { std::mem::transmute(method.implementation()) };
+         unsafe { f(link, set_fps, 30) };
+ 
+-        assert!(!link_of(link).timer.is_null());
++        assert!(
++            schedule_state(link_of(link))
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .timer
++                .is_some()
++        );
+         send(link, "invalidate");
+     }
+ 
++    /// A display link added to a worker thread's `NSRunLoop` (as Clay/Flutter's
++    /// `VSyncWaiterDarwin` does on `lynx.clay.raster`) must fire on that worker
++    /// thread rather than on the main loop.
++    #[test]
++    fn add_to_run_loop_fires_on_the_requested_worker_thread() {
++        use std::sync::atomic::AtomicU64;
++        static FIRED_ON: AtomicU64 = AtomicU64::new(0);
++        unsafe extern "C" fn record_thread(_receiver: Id, _sel: Sel, link: Id) {
++            // SAFETY: returns current thread id.
++            let tid = unsafe { libc::pthread_self() as u64 };
++            FIRED_ON.store(tid, Ordering::Release);
++            send(link, "invalidate");
++        }
++
++        crate::bootstrap();
++        FIRED_ON.store(0, Ordering::Release);
++
++        let target_class = corefoundation::base::register(
++            c"DisplayLinkWorkerThreadTarget",
++            None,
++            size_of::<usize>(),
++            false,
++        );
++        let selector = objc::sel::get("workerTick:");
++        target_class.replace_method(selector, record_thread as *const c_void, c"v24@0:8@16");
++        let target = unsafe { corefoundation::base::allocate::<usize>(target_class) } as Id;
++
++        let screen = match crate::screen::screen_object(c"UIScreen", 0) {
++            s if !s.is_null() => s,
++            _ => return,
++        };
++        let make = objc::sel::get("displayLinkWithTarget:selector:");
++        let method = unsafe { objc::object::class_of(screen) }
++            .and_then(|c| c.method(make))
++            .unwrap();
++        let make_fn: unsafe extern "C" fn(Id, Sel, Id, Sel) -> Id =
++            unsafe { std::mem::transmute(method.implementation()) };
++        let link = unsafe { make_fn(screen, make, target, selector) };
++        objc::arc::retain(link);
++
++        let link_addr = link as usize;
++        let worker = std::thread::spawn(move || {
++            let worker_tid = unsafe { libc::pthread_self() as u64 };
++            let ns_run_loop = objc::class::lookup(c"NSRunLoop").expect("NSRunLoop registered");
++            let current_sel = objc::sel::get("currentRunLoop");
++            let current_m = ns_run_loop.metaclass().method(current_sel).unwrap();
++            let get_current: unsafe extern "C" fn(Id, Sel) -> Id =
++                unsafe { std::mem::transmute(current_m.implementation()) };
++            let rl = unsafe { get_current(ns_run_loop as *const _ as Id, current_sel) };
++
++            let add_sel = objc::sel::get("addToRunLoop:forMode:");
++            let link = link_addr as Id;
++            let add_m = unsafe { objc::object::class_of(link) }
++                .and_then(|c| c.method(add_sel))
++                .unwrap();
++            let add_fn: unsafe extern "C" fn(Id, Sel, Id, Id) =
++                unsafe { std::mem::transmute(add_m.implementation()) };
++            let common = foundation::string::from_str(corefoundation::runloop::COMMON_MODES);
++            unsafe { add_fn(link, add_sel, rl, common) };
++
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++            let cf_loop = corefoundation::runloop::current();
++            while FIRED_ON.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
++                cf_loop.run_in_mode(corefoundation::runloop::DEFAULT_MODE, 0.05, false);
++            }
++            worker_tid
++        });
++
++        let worker_tid = worker.join().expect("worker thread panicked");
++        assert_eq!(
++            FIRED_ON.load(Ordering::Acquire),
++            worker_tid,
++            "display link did not fire on the requested worker NSRunLoop"
++        );
++        objc::arc::release(link);
++    }
++
+     /// Roblox sets the same rate from every call of its link. Only a rate
+     /// that moves the interval may rebuild the timer; the same one again
+     /// leaves it, so the loop is not rebuilt hundreds of times a second.
 diff --git a/crates/appkit/src/event.rs b/crates/appkit/src/event.rs
 index 44ed1219..7dc6ba69 100644
 --- a/crates/appkit/src/event.rs
