@@ -8,7 +8,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${1:-$REPO_ROOT/work}"
 ROSEMARY_DIR="$WORK_DIR/rosemary-src"
 ROSEMARY_REV="411f2844cbd44754f727c2ebd22d7a168a506097"
-JOBS="${JOBS:-6}"
 
 mkdir -p "$WORK_DIR"
 
@@ -28,7 +27,7 @@ for patch in "$REPO_ROOT"/patches/*.patch; do
     git -C "$ROSEMARY_DIR" apply "$patch"
 done
 
-echo "==> Building rosemary (nice -n 10, -j $JOBS)..."
-(cd "$ROSEMARY_DIR" && nice -n 10 cargo build -j "$JOBS" --release --bin rosemary)
+echo "==> Building rosemary (nice -n 19, ionice -c 3, -j 2)..."
+(cd "$ROSEMARY_DIR" && nice -n 19 ionice -c 3 cargo build -j 2 --locked --release --bin rosemary)
 
 echo "==> Built: $ROSEMARY_DIR/target/release/rosemary"

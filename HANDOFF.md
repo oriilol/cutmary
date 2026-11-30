@@ -383,7 +383,12 @@ Verificado en vivo en CachyOS x86_64 (KDE Plasma Wayland 2560×1440 @ 1.25×, RT
 
 **Estado general**:
 - Todos los flujos principales de CapCut 9.8.0.4799 en Linux están **verificados en vivo** (arranque, Home, editor, importación de fotos/vídeos, texto SDF, efectos, reproducción de Library, menús/popups en Wayland, exportación H.264 MP4, inicio de sesión CEF + OAuth `capcut://` con cuenta Pro, y ventana Pro/Subscription Service).
-- **Siguiente paso**: preparar el launcher GTK4 (`launcher/`), registro automático del esquema `capcut://` (`x-scheme-handler/capcut`), empaquetado (AppImage con Rosemary parcheado / Flatpak / AUR) y primeras builds públicas en GitHub Releases.
+## Launcher y primera AppImage de prueba (30-nov-2026)
+
+- **OAuth**. Después de **Launch**, Cutmary registra `x-scheme-handler/capcut` vía `xdg-mime`. La AppImage registra la ruta del archivo externo para que funcione después de desmontarla. El proceso de Cutmary reenvía el enlace con `rosemary run <CapCut.app> <url>`, usando el binario y el entorno de la sesión. Rosemary abre el buzón de la instancia existente y entrega el Apple Event `GURL`. El botón **Launch** conserva `--new-instance` para arrancar de nuevo tras un crash. Rosemary limpia el socket huérfano de su servidor al volver a adquirir el lock y descarta los registros de procesos muertos.
+- **Primer uso**. En KDE Wayland se conservan `ROSEMARY_DECORATIONS=server` y `ROSEMARY_MENU=none`. En el perfil aislado se verificó el borrado de un `.locked` de 0 bytes al lanzar CapCut. El preflight detecta Vulkan e ICD, SDL3, turbojpeg, WebP y el mismo 7-Zip que usa el instalador. Cerrar la ventana de Cutmary durante una sesión la oculta para mantener disponible el runtime de la AppImage.
+- **Prueba en vivo**. Clio verificó **Launch**, **Show Logs** y **Stop** con el runtime personalizado. En la AppImage verificó el arranque con el runtime incluido y completó un login real con **Open CapCut** en Firefox. Se comprobó con un enlace sintético que Cutmary reenvía al mismo PID y omite la URL de su log. El ensayo del instalador con el DMG local restauró 34 enlaces internos y redujo 236 binarios a x86_64.
+- **Distribución**. La primera AppImage local se construyó con el Rosemary parcheado de `rosemary-src/target/release/rosemary`, que requiere glibc 2.44. La inspección del SquashFS comprobó los tres ejecutables, licencias y archivos de integración de escritorio. El workflow usa Ubuntu 24.04 para una build con una base de sistema más antigua, ofrece una build bajo demanda desde `main` y añade la AppImage y su suma a GitHub Releases al publicar el tag correspondiente. Las recetas de Arch y Flatpak documentan cómo usar el runtime parcheado del host. [Instrucciones de compilación y prueba](launcher/README.md)
 
 
 

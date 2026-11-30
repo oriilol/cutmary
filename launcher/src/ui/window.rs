@@ -47,7 +47,7 @@ pub fn build(app: &adw::Application, ctl: Rc<Controller>) -> adw::ApplicationWin
                 Some(report) => {
                     let names: Vec<&str> = report.missing().iter().map(|c| c.name).collect();
                     banner.set_title(&gtk::glib::markup_escape_text(&format!(
-                        "Missing runtime libraries: {} — CapCut may fail to start or import media",
+                        "Missing system requirements: {}",
                         names.join(", ")
                     )));
                     banner.set_revealed(true);
@@ -74,6 +74,8 @@ pub fn build(app: &adw::Application, ctl: Rc<Controller>) -> adw::ApplicationWin
         .build();
     ctl.attach(&window, &toasts);
 
+    let quit =
+        gio::ActionEntry::builder("quit").activate(|window: &adw::ApplicationWindow, _, _| window.close()).build();
     let logs = gio::ActionEntry::builder("logs")
         .activate({
             let ctl = ctl.clone();
@@ -82,7 +84,7 @@ pub fn build(app: &adw::Application, ctl: Rc<Controller>) -> adw::ApplicationWin
         .build();
     let about =
         gio::ActionEntry::builder("about").activate(|window: &adw::ApplicationWindow, _, _| show_about(window)).build();
-    window.add_action_entries([logs, about]);
+    window.add_action_entries([quit, logs, about]);
     window
 }
 

@@ -6,36 +6,53 @@ Cutmary is a Linux launcher for the macOS version of CapCut. It runs the app’s
 
 ## Get the launcher
 
-The planned distribution channels are AppImage and Flatpak bundles on GitHub Releases, and `cutmary-git` on the Arch User Repository. As of 25 November 2026, the public releases list is empty and the AUR package is pending publication. The packaging recipes are already in the repository. [GitHub Releases](https://github.com/oriilol/cutmary/releases) · [AppImage build script](packaging/appimage/build-appimage.sh) · [Flatpak manifest](packaging/flatpak/org.cutmary.Cutmary.yml) · [Arch PKGBUILD](packaging/aur/PKGBUILD)
+The x86_64 AppImage packages Cutmary, patched Rosemary and 7-Zip. Cutmary installs CapCut locally from its official DMG. The Arch recipe and Flatpak manifest use a patched Rosemary installed separately. [GitHub Releases](https://github.com/oriilol/cutmary/releases) · [Flatpak manifest](packaging/flatpak/org.cutmary.Cutmary.yml) · [Arch PKGBUILD](packaging/aur/PKGBUILD)
 
-To use the launcher today, build it from source with Rust, GTK 4.12+, Libadwaita 1.5+ and GLib development tools. Install 7-Zip and a Vulkan driver for your GPU. The build script below prepares the patched runtime in a dedicated work directory.
+### Try the AppImage
+
+Keep the file at a stable path, make it executable and open it. The host needs GTK 4.12+, Libadwaita 1.5+, `xdg-utils`, SDL3, turbojpeg, WebP, Vulkan with a GPU driver, libcurl and zlib. Where FUSE is unavailable, start with `APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.1.0-x86_64.AppImage`.
+
+1. Leave **Runner** set to **Auto-detected** in Settings to use the packaged runtime.
+2. From **Home**, choose **Install CapCut** to download the official DMG, or **Use local .dmg…** to select your own. The version tested below is 9.8.0.4799. The online installer follows the current download.
+3. Choose **Launch**. Cutmary clears stale zero-byte draft locks with CapCut closed. Use **Show Logs** to inspect a launch or **Stop** to end the session.
+4. In CapCut, choose **Sign in**. Finish in the browser and allow **Open CapCut** when prompted. Cutmary registers `capcut://` on launch and forwards the link to the running session. The browser may ask you to approve opening the external app.
+
+### Build from source
+
+Install Rust 1.92+, the GTK, Libadwaita and GLib build dependencies, and `7zz`. Build Rosemary in the dedicated work directory first.
 
 ```sh
 git clone https://github.com/oriilol/cutmary.git
 cd cutmary
 ./scripts/build-rosemary.sh
-cargo run --release --locked --manifest-path launcher/Cargo.toml
+nice -n 19 ionice -c 3 cargo build -j 2 --release --locked --manifest-path launcher/Cargo.toml
+./launcher/target/release/cutmary
 ```
 
-1. In **Settings → Runtime (Rosemary)**, select the custom runner and choose `work/rosemary-src/target/release/rosemary` from the checkout.
-2. From **Home**, choose **Install CapCut** to download the official DMG, or **Use local .dmg…** to select your own. The version tested below is 9.8.0.4799. The online installer follows the current download.
-3. Choose **Launch**. The launcher removes stale empty project locks before startup. **Show Logs** opens the current session log. **Repair Drafts** in Settings can restore a damaged draft from its backup.
+In **Settings → Runtime (Rosemary)**, select **Custom** and choose `work/rosemary-src/target/release/rosemary`. To build the AppImage with that same binary, run:
 
-The Flatpak recipe uses Rosemary on the host. The AppImage builder can include a patched runtime through `ROSEMARY_BIN`. The Arch recipe packages the launcher. [Launcher settings, paths and build instructions](launcher/README.md)
+```sh
+ROSEMARY_BIN="$PWD/work/rosemary-src/target/release/rosemary" \
+  ./packaging/appimage/build-appimage.sh
+```
+
+The build writes `dist/Cutmary-<version>-x86_64.AppImage`. Set `SEVENZZ_BIN` if the official `7zz` executable is outside your PATH. [Launcher settings and packaging instructions](launcher/README.md)
 
 ## Current status
 
-CapCut 9.8.0.4799 was tested on CachyOS x86_64 with KDE Plasma Wayland and an NVIDIA GeForce RTX 5060 Ti.
+CapCut 9.8.0.4799 was verified on 30 November 2026 on CachyOS x86_64 with KDE Plasma Wayland at 2560×1440 and 1.25× scale, using an NVIDIA GeForce RTX 5060 Ti.
 
 | Workflow | Result on this system |
 | --- | --- |
-| Start CapCut and open an existing project | Home and editor render at 1.25× scale. Maximizing the editor fills the window. |
-| Import photos | Several JPGs imported consecutively. Four clips showed thumbnails on the timeline. The Effects panel opened and the Export button became active. Exporting a file still needs a live test. |
-| Open the context menu | Position and transparency verified. Opening took about 150–190 ms in the recorded run, with intermittent opacity on the OpenGL path. |
-| Play the timeline | A live Wayland test on the RTX 5060 Ti reproduced a blank preview and playback stalls in an existing project. |
-| Import MP4 video | Nine CoreVideo APIs are implemented and tested. The full import and playback workflow still needs verification. |
+| Start CapCut and open a project | Home and editor render at 1.25× scale. Maximizing the editor fills the window. |
+| Import and edit media | Photos and MP4 videos import, preview and play on the timeline. SDF text and effects render. |
+| Play media from Library | Photos and videos load and play. |
+| Open Wayland menus and popups | Context menus, export dropdowns and timeline drag tooltips work. |
+| Export H.264 MP4 | The Export dialog accepts settings and writes an H.264 MP4. |
+| Sign in with a Pro account | The CEF dialog opens the browser and the `capcut://` callback completes sign-in. |
+| Open the Pro subscription window | **Subscription Service** renders and closes cleanly. |
 
-The handoff records the test conditions, measurements and outstanding work. [Verification notes](HANDOFF.md#resultados-cachyos)
+The handoff records the live runtime tests and the launcher smoke tests. [Verification notes](HANDOFF.md)
 
 ## Architecture & Patch Series
 
@@ -67,11 +84,11 @@ patches/
 
 - **OS:** Linux `x86_64` (tested on CachyOS / Arch Linux with KDE Plasma Wayland + XWayland)
 - **Toolchain:** Rust (`cargo` / `rustc`), `git`, `python3`, `curl`, `7zz` (7-Zip)
-- **System Libraries:** `sdl3`, `libcurl`, `zlib`, `fuse3` (optional: `appimagetool` for `.AppImage` output)
+- **System libraries:** SDL3, libcurl, zlib, turbojpeg, WebP and Vulkan with a GPU driver. The AppImage can use FUSE 3.
 
 On Arch Linux / CachyOS:
 ```bash
-sudo pacman -S --needed git rust curl 7zip python sdl3 zlib fuse3
+sudo pacman -S --needed git rust curl 7zip python sdl3 zlib libjpeg-turbo libwebp vulkan-icd-loader gtk4 libadwaita xdg-utils fuse3
 ```
 
 ---
@@ -83,7 +100,7 @@ sudo pacman -S --needed git rust curl 7zip python sdl3 zlib fuse3
 git clone https://github.com/oriilol/cutmary.git
 cd cutmary
 
-# 2. Clone upstream Rosemary, apply our patch series, and build (CPU-friendly: nice -n 10, -j 6)
+# 2. Clone upstream Rosemary, apply our patch series, and build with two jobs
 ./scripts/build-rosemary.sh
 
 # 3. Download the latest macOS CapCut DMG directly from ByteDance's CDN & restore QML symlinks
@@ -97,10 +114,7 @@ drafts="$HOME/.local/share/rosemary/prefixes/default/root/Users/$USER/Movies/Cap
 if [ -d "$drafts" ]; then
     find "$drafts" -mindepth 2 -maxdepth 2 -type f -name '*.locked' -size 0c -delete
 fi
-./work/rosemary-src/target/release/rosemary run --new-instance ./work/extracted/CapCut.app
-
-# 6. Package as a portable AppDir / AppImage (thinned to x86_64)
-./scripts/package-appimage.sh ./work/rosemary-src/target/release/rosemary ./work/extracted/CapCut.app
+(ulimit -c 0; ./work/rosemary-src/target/release/rosemary run --new-instance ./work/extracted/CapCut.app)
 ```
 
 ---

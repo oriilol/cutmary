@@ -51,6 +51,7 @@ enum Target {
     Library(&'static [&'static str]),
     /// A Vulkan ICD manifest (the GPU driver).
     VulkanIcd,
+    SevenZip,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +94,12 @@ const REQUIREMENTS: &[Requirement] = &[
         target: Target::VulkanIcd,
         packages: ["", "mesa-vulkan-drivers", "mesa-vulkan-drivers"],
     },
+    Requirement {
+        name: "7-Zip",
+        purpose: "Extract the CapCut installer (7zz)",
+        target: Target::SevenZip,
+        packages: ["7zip", "7zip", "7zip"],
+    },
 ];
 
 pub const ICD_DIRS: &[&str] = &["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d"];
@@ -104,6 +111,7 @@ pub trait Probe {
     /// File names in `dir` (empty if missing).
     fn list_dir(&self, dir: &str) -> Vec<String>;
     fn os_release(&self) -> Option<String>;
+    fn sevenzip(&self) -> Option<std::path::PathBuf>;
 }
 
 /// Probes this machine, or the host through `flatpak-spawn` inside a Flatpak
@@ -129,6 +137,11 @@ impl HostProbe {
 }
 
 impl Probe for HostProbe {
+    fn sevenzip(&self) -> Option<std::path::PathBuf> {
+        // DMG extraction takes place in Cutmary, including inside Flatpak.
+        crate::installer::find_sevenzip()
+    }
+
     fn ldconfig(&self) -> Option<String> {
         // Debian keeps ldconfig in /sbin, outside a user's PATH.
         self.run(&["sh", "-c", "ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null || /usr/sbin/ldconfig -p"])
@@ -191,10 +204,10 @@ impl Report {
     /// One line for the log.
     pub fn summary(&self) -> String {
         if self.all_ok() {
-            return "all runtime libraries found".to_owned();
+            return "all system requirements found".to_owned();
         }
         let names: Vec<&str> = self.missing().iter().map(|c| c.name).collect();
-        let mut line = format!("missing runtime libraries: {}", names.join(", "));
+        let mut line = format!("missing system requirements: {}", names.join(", "));
         if let Some(cmd) = self.install_command() {
             line.push_str(&format!(" (install with: {cmd})"));
         }
@@ -231,6 +244,7 @@ pub fn run(probe: &dyn Probe) -> Report {
                         ICD_DIRS.iter().flat_map(|dir| probe.list_dir(dir)).filter(|f| f.ends_with(".json")).collect();
                     (!icds.is_empty()).then(|| icds.join(", "))
                 }
+                Target::SevenZip => probe.sevenzip().map(|path| path.display().to_string()),
             };
             CheckResult { name: req.name, purpose: req.purpose, found, package: req.packages[package_index] }
         })
@@ -248,6 +262,7 @@ mod tests {
         ldconfig: Option<String>,
         dirs: HashMap<&'static str, Vec<&'static str>>,
         os_release: Option<&'static str>,
+        sevenzip: Option<&'static str>,
     }
 
     impl Probe for FakeHost {
@@ -259,6 +274,9 @@ mod tests {
         }
         fn os_release(&self) -> Option<String> {
             self.os_release.map(str::to_owned)
+        }
+        fn sevenzip(&self) -> Option<std::path::PathBuf> {
+            self.sevenzip.map(Into::into)
         }
     }
 
@@ -276,6 +294,7 @@ mod tests {
             ),
             dirs: HashMap::from([("/usr/share/vulkan/icd.d", vec!["nvidia_icd.json"])]),
             os_release: Some(CACHYOS),
+            sevenzip: Some("/app/bin/7zz"),
         };
         let report = run(&host);
         assert!(report.all_ok(), "{report:?}");
@@ -283,7 +302,8 @@ mod tests {
         assert_eq!(report.install_command(), None);
         assert_eq!(report.checks[1].found.as_deref(), Some("/usr/lib/libwebp.so.7"));
         assert_eq!(report.checks[4].found.as_deref(), Some("nvidia_icd.json"));
-        assert_eq!(report.summary(), "all runtime libraries found");
+        assert_eq!(report.checks[5].found.as_deref(), Some("/app/bin/7zz"));
+        assert_eq!(report.summary(), "all system requirements found");
     }
 
     #[test]
@@ -292,6 +312,7 @@ mod tests {
             ldconfig: Some("\tlibvulkan.so.1 (libc6,x86-64) => /usr/lib/libvulkan.so.1\n".into()),
             dirs: HashMap::from([("/etc/vulkan/icd.d", vec!["radeon_icd.x86_64.json"])]),
             os_release: Some(CACHYOS),
+            sevenzip: Some("/usr/bin/7zz"),
         };
         let report = run(&host);
         let missing: Vec<_> = report.missing().iter().map(|c| c.name).collect();
@@ -309,6 +330,7 @@ mod tests {
                 ("/usr/lib/x86_64-linux-gnu/", vec![]),
             ]),
             os_release: Some("ID=ubuntu\nID_LIKE=debian\n"),
+            sevenzip: Some("/usr/bin/7zz"),
         };
         let report = run(&host);
         assert_eq!(report.distro, Distro::Debian);
@@ -319,10 +341,19 @@ mod tests {
     }
 
     #[test]
+    fn missing_extractor_is_reported_with_the_same_install_hint_as_host_libraries() {
+        let host = FakeHost { os_release: Some(CACHYOS), ..FakeHost::default() };
+        let report = run(&host);
+        let extractor = report.missing().into_iter().find(|check| check.name == "7-Zip").unwrap();
+        assert!(extractor.purpose.contains("installer"));
+        assert!(report.install_command().unwrap().ends_with(" 7zip"));
+    }
+
+    #[test]
     fn unknown_distros_get_no_command() {
         let report = run(&FakeHost { os_release: Some("ID=gentoo\n"), ..FakeHost::default() });
         assert_eq!(report.distro, Distro::Other);
-        assert_eq!(report.missing().len(), 5);
+        assert_eq!(report.missing().len(), 6);
         assert_eq!(report.install_command(), None);
         assert_eq!(Distro::from_os_release("ID=\"fedora\"\n"), Distro::Fedora);
     }

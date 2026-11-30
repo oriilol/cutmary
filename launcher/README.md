@@ -17,13 +17,16 @@ ByteDance's CDN and prepares it locally.
 - **Launch** runs `rosemary run --new-instance CapCut.app`. While CapCut is
   running the button shows **Running…** next to **Stop**, which sends SIGTERM
   to the process group and SIGKILL after 5 s.
+- **Browser sign-in** registers Cutmary as the desktop handler for `capcut://`
+  when you launch CapCut. Choose **Open CapCut** after signing in. Cutmary
+  reuses the session's Rosemary binary, prefix and bundle and leaves the
+  login URL out of the launcher log.
 - **Show Logs** opens a live viewer for `latest.log`, with Copy and Open Logs Folder buttons.
 - Before every launch, while no CapCut instance is running, the 0-byte
   `*.locked` markers that a crashed CapCut leaves in
   `com.lveditor.draft/<draft>/` are removed and logged. Without this, those
   projects refuse to open.
-- A banner appears if host libraries Rosemary needs are missing. It never
-  blocks a launch.
+- A banner lists missing system requirements. You can still choose **Launch**.
 
 **Settings**
 - *Cutmary*: version + GitHub Releases update check, theme, advanced mode.
@@ -35,9 +38,10 @@ ByteDance's CDN and prepares it locally.
 - *Runtime (Rosemary)*: runner (auto / bundled / custom), prefix directory,
   prefix status with `rosemary prefix create|repair`.
 - *System Requirements*: `libturbojpeg.so.0`, `libwebpdecoder.so.3`/`libwebp.so.7`,
-  `libSDL3.so.0`, `libvulkan.so.1` and a Vulkan ICD. Inside the Flatpak these
-  are checked on the host. When something is missing, a copyable install
-  command is shown, e.g. `sudo pacman -S --needed libjpeg-turbo libwebp sdl3`.
+  `libSDL3.so.0`, `libvulkan.so.1`, a Vulkan ICD and 7-Zip. The Flatpak checks
+  libraries on the host and finds its extractor inside the sandbox. When a
+  requirement is missing, Settings shows a distro-specific install command
+  where available.
 - *Graphics & Window*: decorations, application menu, Vulkan present mode, fault handler,
   Ctrl editing shortcuts, custom environment variables (advanced).
 
@@ -65,31 +69,41 @@ All of these variables exist in the Rosemary revision pinned by `scripts/build-r
 | `~/.cache/cutmary/` | in-progress DMG download (resumable, deleted after install) |
 | `~/.local/share/rosemary/prefixes/default` | Rosemary prefix (CapCut projects live under `root/Users/<you>/Movies/CapCut`) |
 
-Rosemary's output goes straight into the log file rather than through a pipe,
-so CapCut keeps running after the launcher closes. The next launcher start
-re-attaches to it through `session.pid`.
+Closing Cutmary's window during a CapCut session hides the launcher. This keeps
+the AppImage available to Rosemary's helpers and lets the browser reach the
+active session. Opening Cutmary again brings the window back. If the launcher
+process exits while CapCut keeps running, a later launch can reattach through
+`session.pid`.
+
+On the AppImage, keep the file at a stable path. If you move it, use **Launch**
+again to refresh the link handler. `xdg-mime query default x-scheme-handler/capcut`
+shows the desktop entry in use. Start with
+`APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.1.0-x86_64.AppImage` if FUSE is unavailable.
 
 ## Build
 
-Needs Rust 1.85+, GTK ≥ 4.12, libadwaita ≥ 1.5, and `glib-compile-resources`. At runtime you also need `7zz` (Arch: `7zip`) and `rosemary`.
+Needs Rust 1.92+, GTK ≥ 4.12, libadwaita ≥ 1.5 and `glib-compile-resources`.
+At runtime you also need `7zz` (Arch package `7zip`), Cutmary's patched Rosemary
+and `xdg-utils` for browser sign-in.
 
 ```bash
 cd launcher
-cargo build --release
+nice -n 19 ionice -c 3 cargo build -j 2 --release --locked
 ./target/release/cutmary
 ```
 
 ## Tests
 
 ```bash
-cargo test            # unit tests: config, env/command builder, Mach-O thinner, symlinks, runner, logs
-cargo clippy --all-targets
+nice -n 19 ionice -c 3 cargo test -j 2 --locked
+nice -n 19 ionice -c 3 cargo clippy -j 2 --locked --all-targets
 ```
 
 The end-to-end install test is opt-in. It downloads about 1.3 GB:
 
 ```bash
-CUTMARY_E2E_DIR=/tmp/cutmary-e2e cargo test --release -- --ignored e2e --nocapture
+CUTMARY_E2E_DIR="$PWD/../work/cutmary-e2e" \
+  nice -n 19 ionice -c 3 cargo test -j 2 --release --locked -- --ignored e2e --nocapture
 # optional: CUTMARY_E2E_DMG=/path/CapCut.dmg  SEVENZZ=/path/7zz
 ```
 
@@ -97,6 +111,7 @@ CUTMARY_E2E_DIR=/tmp/cutmary-e2e cargo test --release -- --ignored e2e --nocaptu
 
 ```
 src/main.rs         application setup, resources, CSS, accelerators
+src/oauth.rs        capcut:// validation and desktop handler registration
 src/config.rs       XDG paths + TOML config
 src/installer.rs    download, verify, 7-Zip extraction, symlink restoration, pipeline
 src/macho.rs        native FAT Mach-O → x86_64 thinner
@@ -109,4 +124,19 @@ src/ui/             controller (state + background work), window, home, settings
 assets/             app icons, symbolic icons, stylesheet (compiled into a GResource)
 ```
 
-Packaging lives in `../packaging/`: the desktop entry, AppStream metainfo, a Flatpak manifest, the AUR `PKGBUILD`, and the AppImage script.
+## Packages
+
+- **AppImage**. From the repository root, set `ROSEMARY_BIN` to the patched
+  executable and run `./packaging/appimage/build-appimage.sh`. Use
+  `SEVENZZ_BIN` for a local copy of the official `7zz`. The builder takes
+  `ROSEMARY_LICENSE` and `SEVENZZ_LICENSE` when the license files are stored
+  separately. GTK, Libadwaita and the runtime's GPU and windowing libraries
+  are provided by the host. The GitHub Actions workflow builds a downloadable
+  artifact on demand from `main` and attaches the AppImage and SHA-256 to
+  published releases with a matching version tag from `main`.
+- **Arch**. Run `makepkg -si` in `packaging/aur` to build the launcher recipe.
+  Install a patched `rosemary` on PATH or select its executable under
+  **Settings → Runtime (Rosemary)**.
+- **Flatpak**. Follow the manifest's local build instructions. Put the
+  Cutmary-patched `rosemary` and `xdg-mime` on the host PATH so Cutmary can
+  start Rosemary and register its exported desktop entry. [Flatpak manifest](../packaging/flatpak/org.cutmary.Cutmary.yml)

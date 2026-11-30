@@ -8,7 +8,9 @@
 #
 # Rosemary is not bundled: Cutmary runs the host's `rosemary` through
 # `flatpak-spawn --host` (hence org.freedesktop.Flatpak), so CapCut runs as a
-# normal host process with Rosemary's own GPU, audio and window access.
+# normal host process with Rosemary's own GPU, audio and window access. Put a
+# Cutmary-patched 'rosemary' on the host PATH and install 'xdg-mime' (xdg-utils)
+# on the host so Cutmary can register the exported desktop entry for OAuth.
 # A Flatpak-bundled Rosemary at /app/bin/rosemary would be picked up first.
 id: org.cutmary.Cutmary
 runtime: org.gnome.Platform
@@ -50,7 +52,7 @@ modules:
         CARGO_HOME: /run/build/cutmary/cargo
         CARGO_NET_OFFLINE: 'true'
     build-commands:
-      - cargo --offline build --release --locked --manifest-path launcher/Cargo.toml
+      - nice -n 19 ionice -c 3 cargo --offline build -j 2 --release --locked --manifest-path launcher/Cargo.toml
       - install -Dm755 launcher/target/release/cutmary /app/bin/cutmary
       - install -Dm644 packaging/org.cutmary.Cutmary.desktop /app/share/applications/org.cutmary.Cutmary.desktop
       - install -Dm644 packaging/org.cutmary.Cutmary.metainfo.xml /app/share/metainfo/org.cutmary.Cutmary.metainfo.xml

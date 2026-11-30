@@ -3,19 +3,21 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gtk::{gio, glib};
+use gtk::{gio, glib, prelude::*};
 
 use crate::config::{Config, Paths, Theme, VERSION};
 use crate::drafts::{self, BrokenDraft, DraftReport};
 use crate::installer::{self, InstallError, InstallOptions, InstalledApp, Progress, Source};
 use crate::logging::Log;
+use crate::oauth;
 use crate::preflight::{self, HostProbe};
-use crate::runner::{self, PrefixAction, PrefixStatus, ResolvedRunner, RunnerEnv, Session};
+use crate::runner::{self, LaunchTarget, PrefixAction, PrefixStatus, ResolvedRunner, RunnerEnv, Session};
 use crate::update::{self, UpdateStatus};
 use crate::util;
 
@@ -49,6 +51,7 @@ pub struct Controller {
     installed_size: Cell<Option<u64>>,
     install_cancel: RefCell<Option<Arc<AtomicBool>>>,
     session: RefCell<Option<Session>>,
+    launch_target: RefCell<Option<LaunchTarget>>,
     prefix_busy: Cell<bool>,
     preflight: RefCell<Option<preflight::Report>>,
     listeners: RefCell<Vec<Listener>>,
@@ -73,6 +76,7 @@ impl Controller {
             installed_size: Cell::new(None),
             install_cancel: RefCell::new(None),
             session: RefCell::new(None),
+            launch_target: RefCell::new(None),
             prefix_busy: Cell::new(false),
             preflight: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
@@ -88,6 +92,7 @@ impl Controller {
     // -- wiring ---------------------------------------------------------------
 
     pub fn attach(&self, window: &adw::ApplicationWindow, toasts: &adw::ToastOverlay) {
+        window.set_hide_on_close(*self.activity.borrow() == Activity::Running);
         self.window.set(Some(window));
         self.toasts.replace(Some(toasts.clone()));
     }
@@ -462,14 +467,20 @@ impl Controller {
                 return;
             }
         };
-        let wayland = util::is_wayland_session();
-        let spec = match runner::launch_spec(&runner, &self.config(), &self.prefix_dir(), &app.path, wayland) {
-            Ok(spec) => spec,
+        let target = match LaunchTarget::new(
+            runner.clone(),
+            &self.config(),
+            &self.prefix_dir(),
+            app.path,
+            util::is_wayland_session(),
+        ) {
+            Ok(target) => target,
             Err(e) => {
                 self.toast(&format!("Custom environment variables: {e}"));
                 return;
             }
         };
+        let spec = target.launch_spec();
         self.log.rotate();
         self.log.info(format!(
             "Cutmary {VERSION}: launching CapCut {}",
@@ -500,8 +511,27 @@ impl Controller {
                 let _ = std::fs::create_dir_all(&self.paths.data_dir);
                 let _ = std::fs::write(self.session_pid_file(), session.pid().to_string());
                 self.session.replace(Some(session));
+                self.launch_target.replace(Some(target));
+                if let Some(window) = self.window() {
+                    // An AppImage must stay mounted while CapCut and its helpers
+                    // run. Keep the app available for browser callbacks as well.
+                    window.set_hide_on_close(true);
+                }
                 self.set_activity(Activity::Running);
                 self.watch_session_end(rx);
+                let in_flatpak = self.paths.in_flatpak;
+                let this = Rc::downgrade(self);
+                run_in_background(
+                    move || oauth::register(in_flatpak),
+                    move |result| {
+                        if let Err(e) = result
+                            && let Some(this) = this.upgrade()
+                        {
+                            this.log.info(format!("CapCut browser handler: {e}"));
+                            this.toast_error("Could not register browser sign-in for CapCut");
+                        }
+                    },
+                );
             }
             Err(e) => {
                 let msg = format!("Could not start {}: {e}", runner.describe());
@@ -511,6 +541,63 @@ impl Controller {
         }
     }
 
+    pub fn open_capcut_url(self: &Rc<Self>, uri: &str) -> Result<(), String> {
+        let result = self.forward_capcut_url(uri);
+        if let Err(error) = &result {
+            if let Some(window) = self.window() {
+                window.present();
+            }
+            self.toast_error(error);
+        }
+        result
+    }
+
+    fn forward_capcut_url(self: &Rc<Self>, uri: &str) -> Result<(), String> {
+        if self.activity() != Activity::Running || !self.session.borrow().as_ref().is_some_and(Session::is_running) {
+            return Err("Launch CapCut from Cutmary before opening a CapCut link".into());
+        }
+        let spec = if let Some(target) = self.launch_target.borrow().as_ref() {
+            target.callback_spec(uri)
+        } else {
+            // An adopted session from an earlier launcher process.
+            let app = self.installed().ok_or("CapCut is not installed")?;
+            let runner = self.resolve_runner()?;
+            LaunchTarget::new(runner, &self.config(), &self.prefix_dir(), app.path, util::is_wayland_session())?
+                .callback_spec(uri)
+        };
+        // A callback can carry a login code. Keep its arguments and the
+        // forwarding subprocess's output out of the log.
+        let mut child = spec
+            .command()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not start the CapCut link handler: {e}"))?;
+        let this = Rc::downgrade(self);
+        run_in_background(
+            move || child.wait(),
+            move |result| {
+                let Some(this) = this.upgrade() else { return };
+                match result {
+                    Ok(status) if status.success() => this.log.info("Handed browser callback to Rosemary"),
+                    result => {
+                        let reason = match result {
+                            Ok(status) => status.to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                        this.log.info(format!("CapCut link delivery failed ({reason})"));
+                        if let Some(window) = this.window() {
+                            window.present();
+                        }
+                        this.toast_error("Could not deliver the browser callback to CapCut");
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+
     /// Waits for the session to end and resets the state.
     fn watch_session_end(self: &Rc<Self>, rx: async_channel::Receiver<SessionEnded>) {
         let this = self.clone();
@@ -518,12 +605,19 @@ impl Controller {
             let ended = rx.recv().await.ok();
             let stopping = *this.activity.borrow() == Activity::Stopping;
             this.session.replace(None);
+            this.launch_target.replace(None);
             let _ = std::fs::remove_file(this.session_pid_file());
             this.set_activity(Activity::Idle);
             let Some(ended) = ended else { return };
             this.log.info(format!("CapCut exited ({})", ended.summary));
             if !stopping && !ended.success {
                 this.toast_error(&format!("CapCut exited unexpectedly ({})", ended.summary));
+            }
+            if let Some(window) = this.window() {
+                window.set_hide_on_close(false);
+                if !window.is_visible() {
+                    window.close();
+                }
             }
         });
     }

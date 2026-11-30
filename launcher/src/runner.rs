@@ -68,8 +68,14 @@ impl RunnerEnv {
 
     fn bundled(&self) -> Option<PathBuf> {
         let dir = self.exe_dir.as_ref()?;
-        [dir.join(ROSEMARY), dir.join("../lib/cutmary").join(ROSEMARY), dir.join("../libexec/cutmary").join(ROSEMARY)]
+        let shared_bin = dir == Path::new("/usr/bin")
+            || dir == Path::new("/usr/local/bin")
+            || dir == &self.home.join(".local/bin")
+            || dir == &self.home.join(".cargo/bin");
+        let sibling = (!shared_bin).then(|| dir.join(ROSEMARY));
+        sibling
             .into_iter()
+            .chain([dir.join("../lib/cutmary").join(ROSEMARY), dir.join("../libexec/cutmary").join(ROSEMARY)])
             .map(|p| util::normalize_lexically(&p))
             .find(|p| util::is_executable(p))
     }
@@ -274,19 +280,36 @@ fn wrap(runner: &ResolvedRunner, args: Vec<OsString>, env: Vec<(String, String)>
     }
 }
 
-/// `rosemary run --new-instance <CapCut.app>` with the configured environment.
-/// `--new-instance` is always passed so a stale claim from a crashed session
-/// never turns a launch into a no-op hand-off.
-pub fn launch_spec(
-    runner: &ResolvedRunner,
-    config: &Config,
-    prefix: &Path,
-    app: &Path,
-    wayland: bool,
-) -> Result<LaunchSpec, String> {
-    let env = rosemary_env(config, prefix, wayland)?;
-    let args = vec!["run".into(), "--new-instance".into(), app.as_os_str().to_owned()];
-    Ok(wrap(runner, args, env))
+/// The runner, bundle and effective environment used by one CapCut session.
+pub struct LaunchTarget {
+    runner: ResolvedRunner,
+    app: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+impl LaunchTarget {
+    pub fn new(
+        runner: ResolvedRunner,
+        config: &Config,
+        prefix: &Path,
+        app: PathBuf,
+        wayland: bool,
+    ) -> Result<Self, String> {
+        Ok(Self { runner, app, env: rosemary_env(config, prefix, wayland)? })
+    }
+
+    pub fn launch_spec(&self) -> LaunchSpec {
+        // Keep a fresh launch independent of app claims left by a crash.
+        let args = vec!["run".into(), "--new-instance".into(), self.app.clone().into_os_string()];
+        wrap(&self.runner, args, self.env.clone())
+    }
+
+    pub fn callback_spec(&self, uri: &str) -> LaunchSpec {
+        // LaunchServices' normal open mode hands the URL to the existing app,
+        // including one that was started with --new-instance.
+        let args = vec!["run".into(), self.app.clone().into_os_string(), uri.into()];
+        wrap(&self.runner, args, self.env.clone())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,7 +486,9 @@ mod tests {
     #[test]
     fn default_launch_command_and_environment() {
         let config = Config::default();
-        let spec = launch_spec(&runner(), &config, Path::new("/p"), Path::new("/d/CapCut.app"), true).unwrap();
+        let target =
+            |wayland| LaunchTarget::new(runner(), &config, Path::new("/p"), "/d/CapCut.app".into(), wayland).unwrap();
+        let spec = target(true).launch_spec();
         assert_eq!(spec.program, PathBuf::from("/usr/bin/rosemary"));
         assert_eq!(args(&spec), ["run", "--new-instance", "/d/CapCut.app"]);
         assert_eq!(spec.env_value("ROSEMARY_PREFIX"), Some("/p"));
@@ -475,9 +500,27 @@ mod tests {
         assert_eq!(spec.env_value("ROSEMARY_UNBOUND_DETAIL"), None);
 
         // On X11 the menu placement is left to Rosemary unless chosen.
-        let x11 = launch_spec(&runner(), &config, Path::new("/p"), Path::new("/d/CapCut.app"), false).unwrap();
+        let x11 = target(false).launch_spec();
         assert_eq!(x11.env_value("ROSEMARY_MENU"), None);
         assert_eq!(args(&x11), ["run", "--new-instance", "/d/CapCut.app"]);
+    }
+
+    #[test]
+    fn capcut_url_uses_open_mode_with_the_running_bundled_system_or_custom_runner() {
+        for source in [RunnerSource::Bundled, RunnerSource::System, RunnerSource::Custom] {
+            let runner = ResolvedRunner { program: "/test/runtime/rosemary".into(), source };
+            let mut config = Config::default();
+            config.launcher.advanced = true;
+            config.graphics.custom_env = "ROSEMARY_PREFIX='/active session'".into();
+            let target =
+                LaunchTarget::new(runner, &config, Path::new("/default"), "/a/CapCut.app".into(), true).unwrap();
+            let uri = "capcut://oauth?code=a%2Bb&state=s#f";
+            let callback = target.callback_spec(uri);
+            assert_eq!(callback.program, Path::new("/test/runtime/rosemary"));
+            assert_eq!(args(&callback), ["run", "/a/CapCut.app", uri]);
+            assert_eq!(callback.env, target.launch_spec().env);
+            assert_eq!(callback.env_value("ROSEMARY_PREFIX"), Some("/active session"));
+        }
     }
 
     #[test]
@@ -544,7 +587,9 @@ mod tests {
     #[test]
     fn flatpak_host_runner_passes_env_as_arguments() {
         let host = ResolvedRunner { program: PathBuf::from("rosemary"), source: RunnerSource::Host };
-        let spec = launch_spec(&host, &Config::default(), Path::new("/p"), Path::new("/a/CapCut.app"), true).unwrap();
+        let target =
+            LaunchTarget::new(host, &Config::default(), Path::new("/p"), "/a/CapCut.app".into(), true).unwrap();
+        let spec = target.launch_spec();
         assert_eq!(spec.program, PathBuf::from("flatpak-spawn"));
         assert!(spec.env.is_empty());
         let a = args(&spec);
@@ -553,6 +598,20 @@ mod tests {
         assert!(a.contains(&"--env=ROSEMARY_MENU=none".to_owned()));
         assert!(a.contains(&"--env=ROSEMARY_KEEP_FAULT_HANDLER=1".to_owned()));
         assert_eq!(&a[a.len() - 4..], ["rosemary", "run", "--new-instance", "/a/CapCut.app"]);
+    }
+
+    #[test]
+    fn flatpak_host_callback_forwards_the_same_prefix_and_keeps_the_url_as_one_argument() {
+        let host = ResolvedRunner { program: "rosemary".into(), source: RunnerSource::Host };
+        let target =
+            LaunchTarget::new(host, &Config::default(), Path::new("/p q"), "/a/CapCut.app".into(), true).unwrap();
+        let uri = "capcut://oauth?code=one&state=two";
+        let callback = target.callback_spec(uri);
+        let callback_args = args(&callback);
+        assert_eq!(callback.program, Path::new("flatpak-spawn"));
+        assert!(callback.env.is_empty());
+        assert!(callback_args.contains(&"--env=ROSEMARY_PREFIX=/p q".into()));
+        assert_eq!(&callback_args[callback_args.len() - 4..], ["rosemary", "run", "/a/CapCut.app", uri]);
     }
 
     #[test]
@@ -591,7 +650,7 @@ mod tests {
         executable(&d.join("app/lib/cutmary/rosemary"));
         let bundled = resolve_runner(&config, &env).unwrap();
         assert_eq!(bundled.source, RunnerSource::Bundled);
-        assert_eq!(bundled.program, d.join("app/lib/cutmary/rosemary"));
+        assert_eq!(bundled.program, util::normalize_lexically(&d.join("app/lib/cutmary/rosemary")));
 
         config.runtime.runner = RunnerChoice::Custom;
         assert!(resolve_runner(&config, &env).is_err());
@@ -607,6 +666,17 @@ mod tests {
         env.home = d.join("nohome");
         env.in_flatpak = true;
         assert_eq!(resolve_runner(&config, &env).unwrap().source, RunnerSource::Host);
+    }
+
+    #[test]
+    fn rosemary_beside_cutmary_in_a_shared_user_bin_is_a_system_runner() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        executable(&bin.join("rosemary"));
+        let env = RunnerEnv { exe_dir: Some(bin.clone()), home: home.path().to_path_buf(), ..RunnerEnv::default() };
+        let runner = resolve_runner(&Config::default(), &env).unwrap();
+        assert_eq!(runner.source, RunnerSource::System);
+        assert_eq!(runner.program, bin.join("rosemary"));
     }
 
     #[test]

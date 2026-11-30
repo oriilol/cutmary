@@ -1,0 +1,92 @@
+name: Cutmary AppImage
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Verify the release tag
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor HEAD origin/main
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' launcher/Cargo.toml | head -n1)
+          test "$RELEASE_TAG" = "v$version"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libglib2.0-dev \
+            libcurl4-openssl-dev libxkbcommon-dev zlib1g-dev desktop-file-utils appstream
+          rustup update stable
+          rustup default stable
+
+      - name: Check the launcher and desktop metadata
+        run: |
+          nice -n 19 ionice -c 3 cargo test -j 2 --locked --manifest-path launcher/Cargo.toml
+          nice -n 19 ionice -c 3 cargo clippy -j 2 --locked --all-targets --manifest-path launcher/Cargo.toml
+          desktop-file-validate packaging/org.cutmary.Cutmary.desktop
+          appstreamcli validate --no-net packaging/org.cutmary.Cutmary.metainfo.xml
+
+      - name: Build patched Rosemary
+        run: ./scripts/build-rosemary.sh
+
+      - name: Bundle 7-Zip and build the AppImage
+        run: |
+          mkdir -p work/7zip
+          curl -fL --retry 3 https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz \
+            -o work/7zip/7zip.tar.xz
+          echo '2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e  work/7zip/7zip.tar.xz' | sha256sum -c
+          tar -xJf work/7zip/7zip.tar.xz -C work/7zip 7zz License.txt
+          ROSEMARY_BIN="$PWD/work/rosemary-src/target/release/rosemary" \
+            SEVENZZ_BIN="$PWD/work/7zip/7zz" ./packaging/appimage/build-appimage.sh
+
+      - name: Verify the AppImage contents
+        run: |
+          mkdir -p work/smoke
+          image=$(realpath dist/Cutmary-*-x86_64.AppImage)
+          cd work/smoke
+          "$image" --appimage-extract > files.txt
+          test -z "$(find squashfs-root -iname '*.app' -o -iname '*.dmg')"
+          squashfs-root/usr/bin/rosemary --version
+          squashfs-root/usr/bin/7zz i > /dev/null
+          desktop-file-validate squashfs-root/org.cutmary.Cutmary.desktop
+          cd ../../dist
+          sha256sum "$(basename "$image")" > "$(basename "$image").sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cutmary-appimage-x86_64
+          path: dist/Cutmary-*-x86_64.AppImage*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cutmary-appimage-x86_64
+      - name: Upload the verified build to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" Cutmary-*-x86_64.AppImage*
+          --repo "$GITHUB_REPOSITORY"
