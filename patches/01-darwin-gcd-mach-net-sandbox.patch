@@ -4282,3 +4282,689 @@ index dc6174f7..3f8c9089 100644
      }
  }
  
+diff --git a/crates/darwin/src/stackprobe.rs b/crates/darwin/src/stackprobe.rs
+index 728b580a..86079821 100644
+--- a/crates/darwin/src/stackprobe.rs
++++ b/crates/darwin/src/stackprobe.rs
+@@ -2,22 +2,27 @@
+ #[unsafe(naked)]
+ unsafe extern "C" fn chkstk() {
+     core::arch::naked_asm!(
+-        // `rsp` includes this helper's return address; the caller's future
+-        // stack begins eight bytes above it.
+-        "lea r10, [rsp + 8]",
+-        "mov r11, rax",
+-        "test r11, r11",
+-        "je 3f",
++        // Darwin's `___chkstk_darwin` / `____chkstk_darwin` (compiler-rt) takes
++        // the frame size in `rax` and preserves every GPR so callers can invoke
++        // it in the prologue before spilling argument registers.
++        "push rcx",
++        "push rax",
++        // `rsp` holds saved `rax`, saved `rcx`, and the return address; the
++        // caller's stack frame begins 24 bytes above it.
++        "lea rcx, [rsp + 24]",
++        "cmp rax, 4096",
++        "jb 3f",
+         "2:",
+-        "cmp r11, 4096",
+-        "jbe 3f",
+-        "sub r10, 4096",
+-        "test byte ptr [r10], al",
+-        "sub r11, 4096",
+-        "jmp 2b",
++        "sub rcx, 4096",
++        "test byte ptr [rcx], al",
++        "sub rax, 4096",
++        "cmp rax, 4096",
++        "ja 2b",
+         "3:",
+-        "sub r10, r11",
+-        "test byte ptr [r10], al",
++        "sub rcx, rax",
++        "test byte ptr [rcx], al",
++        "pop rax",
++        "pop rcx",
+         "ret",
+     );
+ }
+@@ -49,9 +54,40 @@ unsafe extern "C" fn chkstk() {
+ #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+ exports::exports! {
+     functions {
+-        "__chkstk_darwin" => chkstk,
++        "__chkstk_darwin" | "___chkstk_darwin" => chkstk,
+     }
+ }
+ 
+ #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+ exports::exports! {}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[cfg(target_arch = "x86_64")]
++    #[test]
++    fn exports_both_darwin_chkstk_spellings_and_preserves_registers() {
++        assert!(symbol("__chkstk_darwin").is_some());
++        assert!(symbol("___chkstk_darwin").is_some());
++
++        let mut rax_out: u64 = 0x4080;
++        let mut rcx_out: u64 = 0x1122_3344_5566_7788;
++        let mut r10_out: u64 = 0xdead_beef_cafe_babe;
++        let mut r11_out: u64 = 0x0123_4567_89ab_cdef;
++        unsafe {
++            core::arch::asm!(
++                "call {chkstk}",
++                chkstk = sym chkstk,
++                inout("rax") rax_out,
++                inout("rcx") rcx_out,
++                inout("r10") r10_out,
++                inout("r11") r11_out,
++            );
++        }
++        assert_eq!(rax_out, 0x4080);
++        assert_eq!(rcx_out, 0x1122_3344_5566_7788);
++        assert_eq!(r10_out, 0xdead_beef_cafe_babe);
++        assert_eq!(r11_out, 0x0123_4567_89ab_cdef);
++    }
++}
+diff --git a/crates/darwin/src/stdio/open.rs b/crates/darwin/src/stdio/open.rs
+index 018870a8..47d1024e 100644
+--- a/crates/darwin/src/stdio/open.rs
++++ b/crates/darwin/src/stdio/open.rs
+@@ -263,6 +263,101 @@ pub unsafe extern "C" fn tmpfile() -> *mut File {
+ /// Streams `popen` opened, with their descriptor and the shell's pid.
+ static POPENED: Mutex<Vec<(usize, c_int, libc::pid_t)>> = Mutex::new(Vec::new());
+ 
++/// Deterministic macOS-style hardware UUID and serial derived from the host
++/// machine ID so `ioreg -c IOPlatformExpertDevice` answers consistently without
++/// spawning a Darwin shell subprocess on every query.
++fn platform_identity() -> (String, String) {
++    let bytes = starnix::system::host_uuid().unwrap_or([
++        0x52, 0x4f, 0x53, 0x45, 0x4d, 0x41, 0x42, 0x59, 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
++        0x07,
++    ]);
++    let uuid = format!(
++        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
++        bytes[0],
++        bytes[1],
++        bytes[2],
++        bytes[3],
++        bytes[4],
++        bytes[5],
++        bytes[6],
++        bytes[7],
++        bytes[8],
++        bytes[9],
++        bytes[10],
++        bytes[11],
++        bytes[12],
++        bytes[13],
++        bytes[14],
++        bytes[15],
++    );
++    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
++    let mut serial = String::from("C02");
++    for &b in &bytes[..9] {
++        serial.push(ALPHABET[usize::from(b) % ALPHABET.len()] as char);
++    }
++    (uuid, serial)
++}
++
++/// Fast in-process response for read-only `ioreg` and `sw_vers` queries that
++/// macOS apps run via `popen` when probing platform UUID/serial, OS version, or
++/// NVMe devices. Avoiding a `/bin/sh` + Rosemary re-exec cuts ~100 ms per call
++/// and stops callers like `libdeviceregister_shared` from retrying indefinitely.
++fn synthetic_ioreg_output(command: &CStr) -> Option<String> {
++    let text = command.to_str().ok()?.trim();
++    if text == "sw_vers; sysctl kern.ostype kern.osrelease kern.osrevision kern.uuid" {
++        let (uuid, _) = platform_identity();
++        let product = prefix::release::product_version();
++        let build = prefix::release::build();
++        let (major, _, _) = crate::sysctl::macos_version();
++        let darwin_major = major.saturating_add(9);
++        return Some(format!(
++            "ProductName:\t\tmacOS\n\
++             ProductVersion:\t\t{product}\n\
++             BuildVersion:\t\t{build}\n\
++             kern.ostype: Darwin\n\
++             kern.osrelease: {darwin_major}.0.0\n\
++             kern.osrevision: 199506\n\
++             kern.uuid: {uuid}\n"
++        ));
++    }
++    if text == "sw_vers" || text == "/usr/bin/sw_vers" {
++        let product = prefix::release::product_version();
++        let build = prefix::release::build();
++        return Some(format!(
++            "ProductName:\t\tmacOS\n\
++             ProductVersion:\t\t{product}\n\
++             BuildVersion:\t\t{build}\n"
++        ));
++    }
++    if text.bytes().any(|b| matches!(b, b'|' | b';' | b'&' | b'>' | b'<' | b'`' | b'$' | b'\n')) {
++        return None;
++    }
++    let mut tokens = text.split_ascii_whitespace();
++    let program = tokens.next()?;
++    if program != "ioreg" && program != "/usr/sbin/ioreg" {
++        return None;
++    }
++    let args: Vec<&str> = tokens.collect();
++    if args.contains(&"IOPlatformExpertDevice") {
++        let (uuid, serial) = platform_identity();
++        return Some(format!(
++            "+-o Root  <class IORegistryEntry, id 0x100000100, retain 12>\n\
++             \x20 +-o MacBookPro16,1  <class IOPlatformExpertDevice, id 0x100000110, registered, matched, active, busy 0 (0 ms), retain 40>\n\
++             \x20   {{\n\
++             \x20     \"manufacturer\" = <\"Apple Inc.\">\n\
++             \x20     \"model\" = <\"MacBookPro16,1\">\n\
++             \x20     \"board-id\" = <\"Mac-E1008331FDC96864\">\n\
++             \x20     \"IOPlatformSerialNumber\" = \"{serial}\"\n\
++             \x20     \"IOPlatformUUID\" = \"{uuid}\"\n\
++             \x20   }}\n"
++        ));
++    }
++    if args.contains(&"IONVMeBlockStorageDevice") {
++        return Some(String::new());
++    }
++    None
++}
++
+ /// `FILE *popen(const char *command, const char *mode)`
+ ///
+ /// `r`, `w`, or Darwin's bidirectional `r+`, each optionally with `e`.
+@@ -292,6 +387,50 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
+             return std::ptr::null_mut();
+         }
+     };
++    if kind == b"r"
++        && let Some(output) = synthetic_ioreg_output(command)
++    {
++        let mut ends = [-1 as c_int; 2];
++        // SAFETY: writable pipe descriptor pair.
++        if unsafe { libc::pipe(ends.as_mut_ptr()) } < 0 {
++            return std::ptr::null_mut();
++        }
++        if cloexec {
++            // SAFETY: freshly opened pipe read end.
++            unsafe { libc::fcntl(ends[0], libc::F_SETFD, libc::FD_CLOEXEC) };
++        }
++        let bytes = output.as_bytes();
++        let mut written = 0;
++        while written < bytes.len() {
++            // SAFETY: `ends[1]` is open and `bytes[written..]` is valid.
++            let n = unsafe {
++                libc::write(
++                    ends[1],
++                    bytes[written..].as_ptr().cast(),
++                    bytes.len() - written,
++                )
++            };
++            if n <= 0 {
++                break;
++            }
++            written += n as usize;
++        }
++        // SAFETY: close write end so reader sees EOF after the payload.
++        unsafe { libc::close(ends[1]) };
++        // SAFETY: `ends[0]` is a valid read descriptor and mode is constant.
++        let fp = unsafe { fdopen(ends[0], c"r".as_ptr()) };
++        if fp.is_null() {
++            // SAFETY: `fdopen` failed, so we still own `ends[0]`.
++            unsafe { libc::close(ends[0]) };
++            return std::ptr::null_mut();
++        }
++        // `pid == 0` marks a synthetic in-process stream completed with status 0.
++        POPENED
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push((fp as usize, ends[0], 0));
++        return fp;
++    }
+     let mut ends = [-1 as c_int; 2];
+     // SAFETY: a writable pair of descriptors.
+     let made = unsafe {
+@@ -374,6 +513,9 @@ pub unsafe extern "C" fn pclose(fp: *mut File) -> c_int {
+     };
+     // SAFETY: the caller's stream.
+     unsafe { super::fclose(fp) };
++    if pid == 0 {
++        return 0;
++    }
+     match crate::spawn::wait_child(pid, true) {
+         Ok(Some(status)) => status,
+         Ok(None) => -1,
+diff --git a/crates/darwin/src/stdio/tests.rs b/crates/darwin/src/stdio/tests.rs
+index 576efef6..d6963497 100644
+--- a/crates/darwin/src/stdio/tests.rs
++++ b/crates/darwin/src/stdio/tests.rs
+@@ -504,6 +504,43 @@ fn popen_reads_a_command_s_output_and_pclose_returns_its_status() {
+     }
+ }
+ 
++#[test]
++fn popen_synthesises_ioreg_platform_and_nvme_queries_without_shell() {
++    // SAFETY: constant C strings and streams returned by `popen`.
++    unsafe {
++        let fp = popen(c"ioreg -c IOPlatformExpertDevice -d 2".as_ptr(), c"r".as_ptr());
++        assert!(!fp.is_null());
++        let mut all = String::new();
++        let mut buf = [0 as c_char; 256];
++        while !fgets(buf.as_mut_ptr(), buf.len() as c_int, fp).is_null() {
++            all.push_str(CStr::from_ptr(buf.as_ptr()).to_str().unwrap());
++        }
++        assert_eq!(pclose(fp), 0);
++        assert!(all.contains("\"IOPlatformUUID\""), "got: {all}");
++        assert!(all.contains("\"IOPlatformSerialNumber\""), "got: {all}");
++        assert!(all.contains("\"manufacturer\""), "got: {all}");
++
++        // Second call must produce identical deterministic identity.
++        let fp2 = popen(c"ioreg -c IOPlatformExpertDevice -d 2".as_ptr(), c"r".as_ptr());
++        assert!(!fp2.is_null());
++        let mut all2 = String::new();
++        while !fgets(buf.as_mut_ptr(), buf.len() as c_int, fp2).is_null() {
++            all2.push_str(CStr::from_ptr(buf.as_ptr()).to_str().unwrap());
++        }
++        assert_eq!(pclose(fp2), 0);
++        assert_eq!(all, all2);
++
++        // NVMe probe completes immediately with status 0 and empty output.
++        let fp3 = popen(
++            c"/usr/sbin/ioreg -rd1 -w0 -c IONVMeBlockStorageDevice".as_ptr(),
++            c"r".as_ptr(),
++        );
++        assert!(!fp3.is_null());
++        assert!(fgets(buf.as_mut_ptr(), buf.len() as c_int, fp3).is_null());
++        assert_eq!(pclose(fp3), 0);
++    }
++}
++
+ #[test]
+ fn tmpfile_is_readable_writable_and_already_unlinked() {
+     // SAFETY: the stream `tmpfile` returns.
+diff --git a/crates/darwin/src/sysctl.rs b/crates/darwin/src/sysctl.rs
+index 6d943471..7841da7d 100644
+--- a/crates/darwin/src/sysctl.rs
++++ b/crates/darwin/src/sysctl.rs
+@@ -22,6 +22,7 @@ const KERN_BOOTTIME: i32 = 21;
+ pub const KERN_OSVERSION: i32 = 65;
+ const KERN_OSPRODUCTVERSION: i32 = 138;
+ const KERN_OSPRODUCTVERSIONCOMPAT: i32 = 137;
++const KERN_UUID: i32 = 1002;
+ 
+ /// `CTL_VM` second-level identifiers.
+ const VM_SWAPUSAGE: i32 = 5;
+@@ -331,6 +332,21 @@ const KEYS: &[Key] = &[
+         mib: &[CTL_KERN, KERN_OSPRODUCTVERSIONCOMPAT],
+         source: Source::Guest(|| Some(Value::Str(prefix::release::product_version()))),
+     },
++    Key {
++        name: "kern.uuid",
++        mib: &[CTL_KERN, KERN_UUID],
++        source: Source::Guest(|| {
++            let b = starnix::system::host_uuid().unwrap_or([
++                0x52, 0x4f, 0x53, 0x45, 0x4d, 0x41, 0x42, 0x59, 0x80, 0x01, 0x02, 0x03, 0x04,
++                0x05, 0x06, 0x07,
++            ]);
++            Some(Value::Str(format!(
++                "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
++                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
++                b[13], b[14], b[15],
++            )))
++        }),
++    },
+     Key {
+         name: "kern.hostname",
+         mib: &[CTL_KERN, KERN_HOSTNAME],
+diff --git a/crates/prefix/src/ns/case.rs b/crates/prefix/src/ns/case.rs
+index 44b89adb..9e622282 100644
+--- a/crates/prefix/src/ns/case.rs
++++ b/crates/prefix/src/ns/case.rs
+@@ -1,6 +1,133 @@
++use std::collections::HashMap;
+ use std::ffi::{CStr, CString};
+ use std::os::unix::ffi::OsStringExt;
+-use std::path::{Path, PathBuf};
++use std::os::unix::fs::MetadataExt;
++use std::path::{Component, Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, OnceLock, RwLock};
++
++/// Maximum number of directories kept in the process-wide case-fold index.
++const MAX_CACHED_DIRS: usize = 256;
++/// Upper bound on entries stored in a single mixed-case directory's map.
++/// All-lowercase directories store no map at all (constant memory), so large
++/// hex-hash caches like CapCut's 45k-file image cache stay cached for free.
++const MAX_MIXED_ENTRIES: usize = 65_536;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++struct DirKey {
++    dev: u64,
++    ino: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct DirStamp {
++    mtime_sec: i64,
++    mtime_nsec: i64,
++    ctime_sec: i64,
++    ctime_nsec: i64,
++    size: u64,
++    nlink: u64,
++}
++
++impl DirStamp {
++    fn of(meta: &std::fs::Metadata) -> Self {
++        Self {
++            mtime_sec: meta.mtime(),
++            mtime_nsec: meta.mtime_nsec(),
++            ctime_sec: meta.ctime(),
++            ctime_nsec: meta.ctime_nsec(),
++            size: meta.size(),
++            nlink: meta.nlink(),
++        }
++    }
++}
++
++enum CaseMatch {
++    One(String),
++    Ambiguous,
++}
++
++enum DirEntries {
++    /// Every entry in the directory is valid UTF-8 and contains no ASCII
++    /// uppercase byte (`A-Z`). An all-lowercase query that already failed exact
++    /// lookup cannot match any entry; an uppercase query can only match its
++    /// single lowercased spelling.
++    AllLowercase,
++    /// At least one entry contains an ASCII uppercase byte; map lowercased
++    /// entry name -> sole spelling or ambiguity marker.
++    Mixed(HashMap<String, CaseMatch>),
++    /// An entry was unreadable or non-UTF-8; preserve strict `sole_match`
++    /// semantics by returning `None`.
++    Incomplete,
++    /// Mixed-case directory exceeded `MAX_MIXED_ENTRIES`; fall back to direct
++    /// scan without retaining a huge map.
++    TooLarge,
++}
++
++struct CachedDir {
++    stamp: DirStamp,
++    entries: DirEntries,
++}
++
++struct DirSlot {
++    last_used: AtomicU64,
++    state: RwLock<Option<CachedDir>>,
++    /// Serialises rebuilds of this single directory so concurrent misses do not
++    /// stampede the filesystem's directory inode lock.
++    rebuild: Mutex<()>,
++}
++
++struct DirCache {
++    slots: RwLock<HashMap<DirKey, Arc<DirSlot>>>,
++    clock: AtomicU64,
++}
++
++impl DirCache {
++    fn new() -> Self {
++        Self {
++            slots: RwLock::new(HashMap::new()),
++            clock: AtomicU64::new(1),
++        }
++    }
++
++    fn slot_for(&self, key: DirKey) -> Arc<DirSlot> {
++        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
++        if let Some(slot) = self
++            .slots
++            .read()
++            .unwrap_or_else(|e| e.into_inner())
++            .get(&key)
++        {
++            slot.last_used.store(tick, Ordering::Relaxed);
++            return Arc::clone(slot);
++        }
++        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
++        if let Some(slot) = guard.get(&key) {
++            slot.last_used.store(tick, Ordering::Relaxed);
++            return Arc::clone(slot);
++        }
++        if guard.len() >= MAX_CACHED_DIRS
++            && let Some(oldest) = guard
++                .iter()
++                .min_by_key(|(_, slot)| slot.last_used.load(Ordering::Relaxed))
++                .map(|(&k, _)| k)
++        {
++            guard.remove(&oldest);
++        }
++        let slot = Arc::new(DirSlot {
++            last_used: AtomicU64::new(tick),
++            state: RwLock::new(None),
++            rebuild: Mutex::new(()),
++        });
++        guard.insert(key, Arc::clone(&slot));
++        slot
++    }
++}
++
++fn dir_cache() -> &'static DirCache {
++    static CACHE: OnceLock<DirCache> = OnceLock::new();
++    CACHE.get_or_init(DirCache::new)
++}
+ 
+ /// `path`, spelled the way the filesystem spells it, or `None` if no
+ /// case-insensitive reading of it exists either.
+@@ -25,12 +152,24 @@ pub(crate) fn insensitive(path: &CStr) -> Option<CString> {
+     if wanted.symlink_metadata().is_ok() {
+         return None;
+     }
++    // Common case: the parent directory already exists with its exact spelling
++    // and only the leaf name missed. Check that directly in one `lstat` instead
++    // of walking every ancestor component from `/`.
++    if !text.ends_with('/')
++        && let Some(Component::Normal(leaf)) = wanted.components().next_back()
++        && let Some(parent) = wanted.parent()
++        && !parent.as_os_str().is_empty()
++        && parent.symlink_metadata().is_ok()
++    {
++        let matched = sole_match(parent, leaf.to_str()?)?;
++        let found = matched.to_str()?;
++        return (found != text).then(|| CString::new(found).ok())?;
++    }
+     let mut at = match wanted.is_absolute() {
+         true => PathBuf::from("/"),
+         false => PathBuf::from("."),
+     };
+     for part in wanted.components() {
+-        use std::path::Component;
+         match part {
+             Component::RootDir => continue,
+             Component::CurDir => continue,
+@@ -76,11 +215,122 @@ pub(crate) fn insensitive_at(dirfd: libc::c_int, path: &CStr) -> Option<CString>
+ /// a directory this cannot speak for, and picking either would be a coin toss
+ /// the caller has no way to notice.
+ fn sole_match(directory: &Path, name: &str) -> Option<PathBuf> {
+-    let mut found = None;
++    // Only ASCII letters can differ under `eq_ignore_ascii_case`. Since exact
++    // lookup already failed, a name with no ASCII letters has no case variant.
++    if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
++        return None;
++    }
++    let meta = std::fs::metadata(directory).ok()?;
++    let key = DirKey {
++        dev: meta.dev(),
++        ino: meta.ino(),
++    };
++    let stamp = DirStamp::of(&meta);
++    let slot = dir_cache().slot_for(key);
++
++    if let Some(result) = lookup_cached(&slot, stamp, directory, name) {
++        return result;
++    }
++
++    let _rebuild = slot.rebuild.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(result) = lookup_cached(&slot, stamp, directory, name) {
++        return result;
++    }
++
++    let entries = scan_directory(directory)?;
++    let answer = resolve_in(&entries, directory, name);
++    *slot.state.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedDir { stamp, entries });
++    answer
++}
++
++/// Returns `Some(answer)` when the slot holds a fresh snapshot for `stamp`,
++/// or `None` when a rebuild is needed.
++fn lookup_cached(
++    slot: &DirSlot,
++    stamp: DirStamp,
++    directory: &Path,
++    name: &str,
++) -> Option<Option<PathBuf>> {
++    let guard = slot.state.read().unwrap_or_else(|e| e.into_inner());
++    let cached = guard.as_ref()?;
++    if cached.stamp != stamp {
++        return None;
++    }
++    Some(resolve_in(&cached.entries, directory, name))
++}
++
++fn resolve_in(entries: &DirEntries, directory: &Path, name: &str) -> Option<PathBuf> {
++    match entries {
++        DirEntries::Incomplete => None,
++        DirEntries::AllLowercase => {
++            if !name.bytes().any(|b| b.is_ascii_uppercase()) {
++                return None;
++            }
++            let lower = name.to_ascii_lowercase();
++            let candidate = directory.join(lower);
++            candidate.symlink_metadata().is_ok().then_some(candidate)
++        }
++        DirEntries::Mixed(map) => {
++            let folded = name.to_ascii_lowercase();
++            match map.get(&folded) {
++                Some(CaseMatch::One(actual)) => Some(directory.join(actual)),
++                _ => None,
++            }
++        }
++        DirEntries::TooLarge => scan_sole_match_uncached(directory, name),
++    }
++}
++
++fn scan_directory(directory: &Path) -> Option<DirEntries> {
++    let mut has_uppercase = false;
+     for entry in std::fs::read_dir(directory).ok()? {
+         // An incomplete enumeration cannot prove that a match is unique. In
+         // particular, silently skipping an unreadable entry could make one of
+         // two case-folded names look like the sole match.
++        let Ok(entry) = entry else {
++            return Some(DirEntries::Incomplete);
++        };
++        let candidate = entry.file_name();
++        let Some(candidate) = candidate.to_str() else {
++            return Some(DirEntries::Incomplete);
++        };
++        if candidate.bytes().any(|b| b.is_ascii_uppercase()) {
++            has_uppercase = true;
++            break;
++        }
++    }
++    if !has_uppercase {
++        return Some(DirEntries::AllLowercase);
++    }
++
++    let mut map: HashMap<String, CaseMatch> = HashMap::new();
++    let mut count = 0usize;
++    for entry in std::fs::read_dir(directory).ok()? {
++        let Ok(entry) = entry else {
++            return Some(DirEntries::Incomplete);
++        };
++        let candidate = entry.file_name();
++        let Some(candidate) = candidate.to_str() else {
++            return Some(DirEntries::Incomplete);
++        };
++        count += 1;
++        if count > MAX_MIXED_ENTRIES {
++            return Some(DirEntries::TooLarge);
++        }
++        let folded = candidate.to_ascii_lowercase();
++        match map.get_mut(&folded) {
++            Some(slot) => *slot = CaseMatch::Ambiguous,
++            None => {
++                map.insert(folded, CaseMatch::One(candidate.to_owned()));
++            }
++        }
++    }
++    Some(DirEntries::Mixed(map))
++}
++
++fn scan_sole_match_uncached(directory: &Path, name: &str) -> Option<PathBuf> {
++    let mut found = None;
++    for entry in std::fs::read_dir(directory).ok()? {
+         let entry = entry.ok()?;
+         let candidate = entry.file_name();
+         let candidate = candidate.to_str()?;
+@@ -232,4 +482,59 @@ mod tests {
+         let root = std::env::temp_dir().join(format!("rosemary-path-deep-{}", std::process::id()));
+         std::fs::remove_dir_all(root).expect("the fixture is removed");
+     }
++
++    #[test]
++    fn all_lowercase_directory_resolves_uppercase_queries_and_rejects_misses() {
++        let at = std::env::temp_dir().join(format!("rosemary-path-all-lower-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&at);
++        std::fs::create_dir_all(&at).expect("dir");
++        let _guard = Scratch(at.clone());
++        std::fs::write(at.join("60a8019dac868fa416d81c7610b5b96a.png"), b"x").expect("file");
++
++        // All-lowercase miss populates the AllLowercase cache entry.
++        let miss = CString::new(at.join("ffffffffffffffffffffffffffffffff").to_str().unwrap()).unwrap();
++        assert_eq!(insensitive(&miss), None);
++
++        // Uppercase query resolves via the cached AllLowercase fast path.
++        let upper = CString::new(at.join("60A8019DAC868FA416D81C7610B5B96A.PNG").to_str().unwrap()).unwrap();
++        if !at.join("60A8019DAC868FA416D81C7610B5B96A.PNG").exists() {
++            let found = insensitive(&upper).expect("resolved via AllLowercase cache");
++            assert_eq!(
++                found.to_str().unwrap(),
++                at.join("60a8019dac868fa416d81c7610b5b96a.png").to_str().unwrap()
++            );
++        }
++
++        // Purely numeric missing filename short-circuits immediately.
++        let numeric = CString::new(at.join("123456.789").to_str().unwrap()).unwrap();
++        assert_eq!(insensitive(&numeric), None);
++    }
++
++    #[test]
++    fn mixed_case_cache_invalidates_on_directory_modification_and_detects_ambiguity() {
++        let scratch = scratch("invalidate");
++        let contents = scratch.0.join("Contents");
++        if contents.join("game.ios").exists() {
++            // Case-insensitive host filesystem; skip case-conflict checks.
++            return;
++        }
++        // Populate cache for Contents (contains Game.ios).
++        let q = CString::new(contents.join("game.ios").to_str().unwrap()).unwrap();
++        assert_eq!(
++            insensitive(&q).unwrap().to_str().unwrap(),
++            contents.join("Game.ios").to_str().unwrap()
++        );
++
++        // Add a second case variant -> directory mtime/ctime changes -> must detect ambiguity.
++        std::fs::write(contents.join("GAME.IOS"), b"y").expect("second variant");
++        let q_mixed = CString::new(contents.join("gAmE.iOs").to_str().unwrap()).unwrap();
++        assert_eq!(insensitive(&q_mixed), None);
++
++        // Remove the second variant -> resolves unambiguously again.
++        std::fs::remove_file(contents.join("GAME.IOS")).expect("remove variant");
++        assert_eq!(
++            insensitive(&q_mixed).unwrap().to_str().unwrap(),
++            contents.join("Game.ios").to_str().unwrap()
++        );
++    }
+ }

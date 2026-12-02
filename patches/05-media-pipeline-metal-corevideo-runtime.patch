@@ -465,10 +465,10 @@ index 00000000..56876fa3
 +workspace = true
 diff --git a/crates/accelerate/src/lib.rs b/crates/accelerate/src/lib.rs
 new file mode 100644
-index 00000000..2762eb2f
+index 00000000..acd194e7
 --- /dev/null
 +++ b/crates/accelerate/src/lib.rs
-@@ -0,0 +1,3379 @@
+@@ -0,0 +1,3829 @@
 +//! Accelerate framework (`vImage` and `vDSP`) implementation for Rosemary.
 +//!
 +//! Covers the pixel-conversion, channel-permutation, scaling, rotation,
@@ -3576,14 +3576,437 @@ index 00000000..2762eb2f
 +    }
 +}
 +
++#[repr(C)]
++pub struct DSPSplitComplex {
++    pub realp: *mut f32,
++    pub imagp: *mut f32,
++}
++
++#[repr(C)]
++pub struct DSPComplex {
++    pub real: f32,
++    pub imag: f32,
++}
++
++pub type FFTSetup = *mut std::ffi::c_void;
++
++struct FftSetupData {
++    max_log2n: usize,
++}
++
++pub unsafe extern "C" fn vDSP_create_fftsetup(log2n: usize, _radix: i32) -> FFTSetup {
++    let data = Box::new(FftSetupData { max_log2n: log2n });
++    Box::into_raw(data) as FFTSetup
++}
++
++pub unsafe extern "C" fn vDSP_destroy_fftsetup(setup: FFTSetup) {
++    if !setup.is_null() {
++        drop(unsafe { Box::from_raw(setup as *mut FftSetupData) });
++    }
++}
++
++/// Deinterleave `DSPComplex` pairs into split-complex real/imag buffers.
++/// Apple's `ic` stride is measured in `f32` elements (typically 2).
++pub unsafe extern "C" fn vDSP_ctoz(
++    c: *const DSPComplex,
++    ic: isize,
++    z: *const DSPSplitComplex,
++    iz: isize,
++    n: usize,
++) {
++    if c.is_null() || z.is_null() || n == 0 {
++        return;
++    }
++    let split = unsafe { &*z };
++    if split.realp.is_null() || split.imagp.is_null() {
++        return;
++    }
++    let floats = c as *const f32;
++    for i in 0..n as isize {
++        let base = i * ic;
++        unsafe {
++            *split.realp.offset(i * iz) = *floats.offset(base);
++            *split.imagp.offset(i * iz) = *floats.offset(base + 1);
++        }
++    }
++}
++
++/// Interleave split-complex real/imag buffers into `DSPComplex` pairs.
++/// Apple's `ic` stride is measured in `f32` elements (typically 2).
++pub unsafe extern "C" fn vDSP_ztoc(
++    z: *const DSPSplitComplex,
++    iz: isize,
++    c: *mut DSPComplex,
++    ic: isize,
++    n: usize,
++) {
++    if z.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    let split = unsafe { &*z };
++    if split.realp.is_null() || split.imagp.is_null() {
++        return;
++    }
++    let floats = c as *mut f32;
++    for i in 0..n as isize {
++        let base = i * ic;
++        unsafe {
++            *floats.offset(base) = *split.realp.offset(i * iz);
++            *floats.offset(base + 1) = *split.imagp.offset(i * iz);
++        }
++    }
++}
++
++fn fft_radix2(buf: &mut [(f64, f64)], inverse: bool) {
++    let n = buf.len();
++    if n <= 1 {
++        return;
++    }
++    let mut j = 0usize;
++    for i in 1..n {
++        let mut bit = n >> 1;
++        while j & bit != 0 {
++            j ^= bit;
++            bit >>= 1;
++        }
++        j ^= bit;
++        if i < j {
++            buf.swap(i, j);
++        }
++    }
++    let sign = if inverse { 1.0_f64 } else { -1.0_f64 };
++    let mut len = 2usize;
++    while len <= n {
++        let half = len >> 1;
++        let angle = sign * std::f64::consts::TAU / len as f64;
++        let wlen = (angle.cos(), angle.sin());
++        for start in (0..n).step_by(len) {
++            let mut w = (1.0_f64, 0.0_f64);
++            for k in 0..half {
++                let u = buf[start + k];
++                let t = buf[start + k + half];
++                let v = (t.0 * w.0 - t.1 * w.1, t.0 * w.1 + t.1 * w.0);
++                buf[start + k] = (u.0 + v.0, u.1 + v.1);
++                buf[start + k + half] = (u.0 - v.0, u.1 - v.1);
++                w = (w.0 * wlen.0 - w.1 * wlen.1, w.0 * wlen.1 + w.1 * wlen.0);
++            }
++        }
++        len <<= 1;
++    }
++}
++
++/// In-place real-to-complex / complex-to-real split-complex FFT (`vDSP_fft_zrip`).
++/// Matches Apple vDSP scaling: forward scales by 2; inverse is unnormalized
++/// (round-trip scales by `2 * N`).
++pub unsafe extern "C" fn vDSP_fft_zrip(
++    setup: FFTSetup,
++    c: *const DSPSplitComplex,
++    ic: isize,
++    log2n: usize,
++    direction: i32,
++) {
++    if setup.is_null() || c.is_null() || log2n == 0 || log2n > 24 {
++        return;
++    }
++    let data = unsafe { &*(setup as *const FftSetupData) };
++    if log2n > data.max_log2n {
++        return;
++    }
++    let split = unsafe { &*c };
++    if split.realp.is_null() || split.imagp.is_null() {
++        return;
++    }
++    let n = 1usize << log2n;
++    let half = n >> 1;
++    let mut buf = vec![(0.0_f64, 0.0_f64); n];
++    if direction >= 0 {
++        for k in 0..half {
++            let idx = (k as isize) * ic;
++            buf[2 * k] = (unsafe { *split.realp.offset(idx) } as f64, 0.0);
++            buf[2 * k + 1] = (unsafe { *split.imagp.offset(idx) } as f64, 0.0);
++        }
++        fft_radix2(&mut buf, false);
++        unsafe {
++            *split.realp.offset(0) = (buf[0].0 * 2.0) as f32;
++            *split.imagp.offset(0) = (buf[half].0 * 2.0) as f32;
++        }
++        for k in 1..half {
++            let idx = (k as isize) * ic;
++            unsafe {
++                *split.realp.offset(idx) = (buf[k].0 * 2.0) as f32;
++                *split.imagp.offset(idx) = (buf[k].1 * 2.0) as f32;
++            }
++        }
++    } else {
++        buf[0] = (unsafe { *split.realp.offset(0) } as f64, 0.0);
++        buf[half] = (unsafe { *split.imagp.offset(0) } as f64, 0.0);
++        for k in 1..half {
++            let idx = (k as isize) * ic;
++            let re = unsafe { *split.realp.offset(idx) } as f64;
++            let im = unsafe { *split.imagp.offset(idx) } as f64;
++            buf[k] = (re, im);
++            buf[n - k] = (re, -im);
++        }
++        fft_radix2(&mut buf, true);
++        for k in 0..half {
++            let idx = (k as isize) * ic;
++            unsafe {
++                *split.realp.offset(idx) = buf[2 * k].0 as f32;
++                *split.imagp.offset(idx) = buf[2 * k + 1].0 as f32;
++            }
++        }
++    }
++}
++
++pub unsafe extern "C" fn vDSP_vadd(
++    a: *const f32,
++    ia: isize,
++    b: *const f32,
++    ib: isize,
++    c: *mut f32,
++    ic: isize,
++    n: usize,
++) {
++    if a.is_null() || b.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    for i in 0..n as isize {
++        unsafe { *c.offset(i * ic) = *a.offset(i * ia) + *b.offset(i * ib) };
++    }
++}
++
++/// Apple vDSP `vDSP_vsub(B, IB, A, IA, C, IC, N)` computes `C[i] = A[i] - B[i]`.
++pub unsafe extern "C" fn vDSP_vsub(
++    b: *const f32,
++    ib: isize,
++    a: *const f32,
++    ia: isize,
++    c: *mut f32,
++    ic: isize,
++    n: usize,
++) {
++    if a.is_null() || b.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    for i in 0..n as isize {
++        unsafe { *c.offset(i * ic) = *a.offset(i * ia) - *b.offset(i * ib) };
++    }
++}
++
++pub unsafe extern "C" fn vDSP_vmul(
++    a: *const f32,
++    ia: isize,
++    b: *const f32,
++    ib: isize,
++    c: *mut f32,
++    ic: isize,
++    n: usize,
++) {
++    if a.is_null() || b.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    for i in 0..n as isize {
++        unsafe { *c.offset(i * ic) = *a.offset(i * ia) * *b.offset(i * ib) };
++    }
++}
++
++pub unsafe extern "C" fn vDSP_vsadd(
++    a: *const f32,
++    ia: isize,
++    b: *const f32,
++    c: *mut f32,
++    ic: isize,
++    n: usize,
++) {
++    if a.is_null() || b.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    let add = unsafe { *b };
++    for i in 0..n as isize {
++        unsafe { *c.offset(i * ic) = *a.offset(i * ia) + add };
++    }
++}
++
++pub unsafe extern "C" fn vDSP_vsma(
++    a: *const f32,
++    ia: isize,
++    b: *const f32,
++    c: *const f32,
++    ic: isize,
++    d: *mut f32,
++    id: isize,
++    n: usize,
++) {
++    if a.is_null() || b.is_null() || c.is_null() || d.is_null() || n == 0 {
++        return;
++    }
++    let scale = unsafe { *b };
++    for i in 0..n as isize {
++        unsafe { *d.offset(i * id) = *a.offset(i * ia) * scale + *c.offset(i * ic) };
++    }
++}
++
++pub unsafe extern "C" fn vDSP_vclip(
++    a: *const f32,
++    ia: isize,
++    low: *const f32,
++    high: *const f32,
++    c: *mut f32,
++    ic: isize,
++    n: usize,
++) {
++    if a.is_null() || low.is_null() || high.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    let lo = unsafe { *low };
++    let hi = unsafe { *high };
++    for i in 0..n as isize {
++        let v = unsafe { *a.offset(i * ia) };
++        unsafe { *c.offset(i * ic) = v.max(lo).min(hi) };
++    }
++}
++
++pub unsafe extern "C" fn vDSP_svesq(a: *const f32, ia: isize, c: *mut f32, n: usize) {
++    if c.is_null() {
++        return;
++    }
++    if a.is_null() || n == 0 {
++        unsafe { *c = 0.0 };
++        return;
++    }
++    let mut sum = 0.0_f64;
++    for i in 0..n as isize {
++        let v = unsafe { *a.offset(i * ia) } as f64;
++        sum += v * v;
++    }
++    unsafe { *c = sum as f32 };
++}
++
++pub unsafe extern "C" fn vDSP_maxmgv(a: *const f32, ia: isize, c: *mut f32, n: usize) {
++    if c.is_null() {
++        return;
++    }
++    if a.is_null() || n == 0 {
++        unsafe { *c = 0.0 };
++        return;
++    }
++    let mut best = 0.0_f32;
++    for i in 0..n as isize {
++        let mag = unsafe { *a.offset(i * ia) }.abs();
++        if mag > best {
++            best = mag;
++        }
++    }
++    unsafe { *c = best };
++}
++
++pub unsafe extern "C" fn vDSP_conv(
++    a: *const f32,
++    ia: isize,
++    f: *const f32,
++    if_: isize,
++    c: *mut f32,
++    ic: isize,
++    n: usize,
++    p: usize,
++) {
++    if a.is_null() || f.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    for i in 0..n as isize {
++        let mut sum = 0.0_f64;
++        for j in 0..p as isize {
++            sum += (unsafe { *a.offset((i + j) * ia) } as f64)
++                * (unsafe { *f.offset(j * if_) } as f64);
++        }
++        unsafe { *c.offset(i * ic) = sum as f32 };
++    }
++}
++
++pub unsafe extern "C" fn vDSP_deq22D(
++    a: *const f64,
++    ia: isize,
++    b: *const f64,
++    c: *mut f64,
++    ic: isize,
++    n: usize,
++) {
++    if a.is_null() || b.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    let (b0, b1, b2, a1, a2) = unsafe { (*b, *b.offset(1), *b.offset(2), *b.offset(3), *b.offset(4)) };
++    for k in 2..(n as isize + 2) {
++        let out = unsafe {
++            b0 * *a.offset(k * ia)
++                + b1 * *a.offset((k - 1) * ia)
++                + b2 * *a.offset((k - 2) * ia)
++                - a1 * *c.offset((k - 1) * ic)
++                - a2 * *c.offset((k - 2) * ic)
++        };
++        unsafe { *c.offset(k * ic) = out };
++    }
++}
++
++pub unsafe extern "C" fn vDSP_zvmul(
++    a: *const DSPSplitComplex,
++    ia: isize,
++    b: *const DSPSplitComplex,
++    ib: isize,
++    c: *const DSPSplitComplex,
++    ic: isize,
++    n: usize,
++    conjugate: i32,
++) {
++    if a.is_null() || b.is_null() || c.is_null() || n == 0 {
++        return;
++    }
++    let (sa, sb, sc) = unsafe { (&*a, &*b, &*c) };
++    if sa.realp.is_null()
++        || sa.imagp.is_null()
++        || sb.realp.is_null()
++        || sb.imagp.is_null()
++        || sc.realp.is_null()
++        || sc.imagp.is_null()
++    {
++        return;
++    }
++    let conj = if conjugate < 0 { -1.0_f32 } else { 1.0_f32 };
++    for i in 0..n as isize {
++        let ar = unsafe { *sa.realp.offset(i * ia) };
++        let ai = unsafe { *sa.imagp.offset(i * ia) } * conj;
++        let br = unsafe { *sb.realp.offset(i * ib) };
++        let bi = unsafe { *sb.imagp.offset(i * ib) };
++        unsafe {
++            *sc.realp.offset(i * ic) = ar * br - ai * bi;
++            *sc.imagp.offset(i * ic) = ar * bi + ai * br;
++        }
++    }
++}
++
 +// ---------------------------------------------------------------------------
 +// Exports
 +// ---------------------------------------------------------------------------
 +
 +exports::exports! {
 +    functions {
++        "vDSP_conv" => vDSP_conv,
++        "vDSP_create_fftsetup" => vDSP_create_fftsetup,
++        "vDSP_ctoz" => vDSP_ctoz,
++        "vDSP_deq22D" => vDSP_deq22D,
++        "vDSP_destroy_fftsetup" => vDSP_destroy_fftsetup,
++        "vDSP_fft_zrip" => vDSP_fft_zrip,
++        "vDSP_maxmgv" => vDSP_maxmgv,
++        "vDSP_svesq" => vDSP_svesq,
++        "vDSP_vadd" => vDSP_vadd,
 +        "vDSP_vasm" => vDSP_vasm,
++        "vDSP_vclip" => vDSP_vclip,
++        "vDSP_vmul" => vDSP_vmul,
++        "vDSP_vsadd" => vDSP_vsadd,
++        "vDSP_vsma" => vDSP_vsma,
 +        "vDSP_vsmul" => vDSP_vsmul,
++        "vDSP_vsub" => vDSP_vsub,
++        "vDSP_ztoc" => vDSP_ztoc,
++        "vDSP_zvmul" => vDSP_zvmul,
 +        "vImageAffineWarpCG_ARGB8888" => vImageAffineWarpCG_ARGB8888,
 +        "vImageAffineWarpCG_Planar8" => vImageAffineWarpCG_Planar8,
 +        "vImageBuffer_CopyToCVPixelBuffer" => vImageBuffer_CopyToCVPixelBuffer,
@@ -3845,6 +4268,33 @@ index 00000000..2762eb2f
 +        for (_, addr) in syms {
 +            let mat_ptr = unsafe { *(addr as *const *const vImage_ARGBToYpCbCrMatrix) };
 +            assert!(!mat_ptr.is_null());
++        }
++    }
++
++    #[test]
++    fn vdsp_fft_zrip_round_trips_with_apple_scaling() {
++        let input = [1.0f32, 2.0, -1.0, 0.5, 3.0, -2.0, 0.25, 1.5];
++        let mut real = [0.0f32; 4];
++        let mut imag = [0.0f32; 4];
++        let split = DSPSplitComplex {
++            realp: real.as_mut_ptr(),
++            imagp: imag.as_mut_ptr(),
++        };
++        let setup = unsafe { vDSP_create_fftsetup(3, 2) };
++        assert!(!setup.is_null());
++        unsafe {
++            vDSP_ctoz(input.as_ptr() as *const DSPComplex, 2, &split, 1, 4);
++            vDSP_fft_zrip(setup, &split, 1, 3, 1);
++            vDSP_fft_zrip(setup, &split, 1, 3, -1);
++        }
++        let mut out = [0.0f32; 8];
++        unsafe {
++            vDSP_ztoc(&split, 1, out.as_mut_ptr() as *mut DSPComplex, 2, 4);
++            vDSP_destroy_fftsetup(setup);
++        }
++        // Apple vDSP_fft_zrip forward (2x) + inverse (Nx) scales by 2*N = 16.
++        for (got, want) in out.iter().zip(input.iter()) {
++            assert!((got / 16.0 - want).abs() < 1e-4, "got {got}, want {want}");
 +        }
 +    }
 +}
@@ -7332,7 +7782,7 @@ index a0fa0771..825ee011 100644
  
  [lints]
 diff --git a/crates/metal/src/device.rs b/crates/metal/src/device.rs
-index f38422e9..e953b772 100644
+index f38422e9..f6af15a7 100644
 --- a/crates/metal/src/device.rs
 +++ b/crates/metal/src/device.rs
 @@ -75,6 +75,24 @@ pub(super) unsafe extern "C" fn new_texture(receiver: Id, _sel: Sel, descriptor:
@@ -7416,6 +7866,35 @@ index f38422e9..e953b772 100644
      if function.is_null() || !object::is_kind(function, c"RosemaryMTLFunction") {
          return None;
      }
+@@ -280,6 +329,28 @@ pub(super) unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> bool {
+     true
+ }
+ 
++/// `-newBinaryArchiveWithDescriptor:error:`, `-newDynamicLibrary:error:`, and
++/// `-newDynamicLibraryWithURL:error:`: binary archives and dynamic libraries
++/// are not implemented on the Vulkan backend, so fail cleanly via `NSError**`.
++pub(super) unsafe extern "C" fn unsupported_with_error(
++    _receiver: Id,
++    _sel: Sel,
++    _arg: Id,
++    error: *mut Id,
++) -> Id {
++    if !error.is_null() {
++        // SAFETY: the guest passed a writable `NSError **`.
++        unsafe {
++            *error = foundation::error::make(
++                "MTLBinaryArchiveErrorDomain",
++                1,
++                "unsupported Metal device feature",
++            );
++        }
++    }
++    std::ptr::null_mut()
++}
++
+ /// `-supportsBCTextureCompression`, which the pixel-format table needs in
+ /// order to answer a BC format at all.
+ pub(super) unsafe extern "C" fn supports_bc(receiver: Id, _sel: Sel) -> bool {
 diff --git a/crates/metal/src/encoder/bind.rs b/crates/metal/src/encoder/bind.rs
 index 47a928dc..327b5421 100644
 --- a/crates/metal/src/encoder/bind.rs
@@ -7430,7 +7909,7 @@ index 47a928dc..327b5421 100644
                              (texture.image.view.as_raw(), 0, 0)
                          }
 diff --git a/crates/metal/src/encoder/blit.rs b/crates/metal/src/encoder/blit.rs
-index 197b851a..a2e70091 100644
+index 197b851a..79a4d053 100644
 --- a/crates/metal/src/encoder/blit.rs
 +++ b/crates/metal/src/encoder/blit.rs
 @@ -255,6 +255,7 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
@@ -7489,7 +7968,7 @@ index 197b851a..a2e70091 100644
 +                .device
 +                .cmd_fill_buffer(command.command_buffer, vk_buf, offset, range.length, data);
 +        });
-+    } else if let Ok(staging) = command.gpu.create_buffer(range.length) {
++    } else if let Ok(staging) = command.gpu.acquire_staging_buffer(range.length) {
 +        if !staging.contents.is_null() {
 +            // SAFETY: `staging` is mapped for `range.length` bytes.
 +            unsafe { std::ptr::write_bytes(staging.contents, value, range.length as usize) };
@@ -7514,7 +7993,7 @@ index 197b851a..a2e70091 100644
      let memory = vk::MemoryBarrier::default()
          .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
 diff --git a/crates/metal/src/encoder/command_buffer.rs b/crates/metal/src/encoder/command_buffer.rs
-index 95181bd9..0c5c9099 100644
+index 95181bd9..790727d4 100644
 --- a/crates/metal/src/encoder/command_buffer.rs
 +++ b/crates/metal/src/encoder/command_buffer.rs
 @@ -71,6 +71,7 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
@@ -7525,6 +8004,15 @@ index 95181bd9..0c5c9099 100644
              scheduled_handlers: Vec::new(),
              completed_handlers: Vec::new(),
              presents: Vec::new(),
+@@ -109,7 +110,7 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel)
+         }
+         command.snapshots.clear();
+         for staging in std::mem::take(&mut command.staging) {
+-            gpu.destroy_buffer(staging);
++            gpu.release_staging_buffer(staging);
+         }
+         for secondary in std::mem::take(&mut command.secondaries) {
+             gpu.release_secondary(secondary);
 @@ -146,6 +147,7 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel)
              gpu.release_occlusion_pool(pool);
          }
@@ -7657,7 +8145,7 @@ index 95181bd9..0c5c9099 100644
          presents: std::mem::take(&mut command.presents),
          object: OwnedObjcRef::retain(receiver),
 diff --git a/crates/metal/src/encoder/mod.rs b/crates/metal/src/encoder/mod.rs
-index a00126ec..8f2fd93c 100644
+index a00126ec..2063f002 100644
 --- a/crates/metal/src/encoder/mod.rs
 +++ b/crates/metal/src/encoder/mod.rs
 @@ -290,6 +290,9 @@ pub(crate) struct CommandBuffer {
@@ -7691,6 +8179,15 @@ index a00126ec..8f2fd93c 100644
      /// A set this command buffer already wrote with exactly `entries`.
      fn written_set(
          &self,
+@@ -610,7 +627,7 @@ impl CommandBuffer {
+         if length <= gpu::UPLOAD_CHUNK {
+             return self.reserve(length);
+         }
+-        match self.gpu.create_staging_buffer(length) {
++        match self.gpu.acquire_staging_buffer(length) {
+             Ok(staging) => {
+                 let found = (staging.buffer, 0, staging.contents);
+                 self.staging.push(staging);
 @@ -728,6 +745,16 @@ fn install_attachment_methods(attachment: &'static objc::class::Class) {
      }
  }
@@ -7737,9 +8234,18 @@ index 68701ba0..8f5cff66 100644
              completed_handlers: Vec::new(),
              presents: Vec::new(),
 diff --git a/crates/metal/src/encoder/pass.rs b/crates/metal/src/encoder/pass.rs
-index 879e7e5f..82766b65 100644
+index 879e7e5f..1f527f67 100644
 --- a/crates/metal/src/encoder/pass.rs
 +++ b/crates/metal/src/encoder/pass.rs
+@@ -70,7 +70,7 @@ pub(super) fn record_depth_stencil_bridge(
+         .and_then(|pixels| pixels.checked_mul(bridge.bytes_per_texel))
+         .ok_or("depth/stencil bridge size overflow")?;
+     let buffer = if bridge.staging == vk::Buffer::null() {
+-        let staging = command.gpu.create_staging_buffer(length)?;
++        let staging = command.gpu.acquire_staging_buffer(length)?;
+         let buffer = staging.buffer;
+         command.staging.push(staging);
+         bridge.staging = buffer;
 @@ -1270,6 +1270,7 @@ pub(crate) fn begin_render_pass(
          // Memory another resource may share is not ordered by its image.
          encoder.writes_elsewhere |= hazards::tracked_image(texture).is_none();
@@ -7749,7 +8255,7 @@ index 879e7e5f..82766b65 100644
      for texture in owned_textures {
          objc::arc::release(texture);
 diff --git a/crates/metal/src/encoder/retire.rs b/crates/metal/src/encoder/retire.rs
-index 3aabfec5..ceb6ab07 100644
+index 3aabfec5..9df36efe 100644
 --- a/crates/metal/src/encoder/retire.rs
 +++ b/crates/metal/src/encoder/retire.rs
 @@ -111,6 +111,19 @@ pub(super) struct CommandState {
@@ -7829,6 +8335,15 @@ index 3aabfec5..ceb6ab07 100644
          // The work has completed, so everything the recording referred to and every
          // transient object it created can go.
          crate::capture::finish(self.gpu, std::mem::take(&mut self.captures));
+@@ -243,7 +292,7 @@ impl Submission {
+             self.gpu.release_upload_chunk(chunk);
+         }
+         for staging in self.staging.drain(..) {
+-            self.gpu.destroy_buffer(staging);
++            self.gpu.release_staging_buffer(staging);
+         }
+         for secondary in self.secondaries.drain(..) {
+             self.gpu.release_secondary(secondary);
 diff --git a/crates/metal/src/encoder/state.rs b/crates/metal/src/encoder/state.rs
 index 7d004046..531c7939 100644
 --- a/crates/metal/src/encoder/state.rs
@@ -7848,7 +8363,7 @@ index 7d004046..531c7939 100644
  }
  
 diff --git a/crates/metal/src/exports.rs b/crates/metal/src/exports.rs
-index 5fc10bc6..89d824eb 100644
+index 5fc10bc6..5eadf78b 100644
 --- a/crates/metal/src/exports.rs
 +++ b/crates/metal/src/exports.rs
 @@ -87,6 +87,27 @@ pub unsafe extern "C" fn MTLCopyAllDevices() -> Id {
@@ -7888,7 +8403,15 @@ index 5fc10bc6..89d824eb 100644
          "MTLTextureDescriptor",
          "MTLVertexDescriptor",
          "MTLVertexAttributeDescriptor",
-@@ -134,7 +155,33 @@ pub fn data_symbols() -> Vec<(String, u64)> {
+@@ -124,6 +145,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
+         "MTLStageInputOutputDescriptor",
+         "MTLSharedEventListener",
+         "MTLCommandBufferDescriptor",
++        "MTLBinaryArchiveDescriptor",
+     ]
+     .into_iter()
+     .filter_map(|name| {
+@@ -134,7 +156,33 @@ pub fn data_symbols() -> Vec<(String, u64)> {
              objc::class::ptr(class) as usize as u64,
          ))
      })
@@ -7923,7 +8446,7 @@ index 5fc10bc6..89d824eb 100644
  }
  
  /// Metal's entry points.
-@@ -142,13 +189,16 @@ pub fn data_symbols() -> Vec<(String, u64)> {
+@@ -142,13 +190,16 @@ pub fn data_symbols() -> Vec<(String, u64)> {
  /// The crate has a module of this name too, so the macro is spelled absolutely.
  mod entries {
      use super::{
@@ -8231,7 +8754,7 @@ index 73bd0367..8a806f86 100644
              aspect: vk::ImageAspectFlags::COLOR,
              width: 0,
 diff --git a/crates/metal/src/lib.rs b/crates/metal/src/lib.rs
-index e3039156..66d1ac97 100644
+index e3039156..6e319ed3 100644
 --- a/crates/metal/src/lib.rs
 +++ b/crates/metal/src/lib.rs
 @@ -19,6 +19,7 @@ mod overlay;
@@ -8253,7 +8776,21 @@ index e3039156..66d1ac97 100644
  };
  
  struct Device {
-@@ -239,6 +240,8 @@ pub fn bootstrap() {
+@@ -210,8 +211,13 @@ pub fn bootstrap() {
+             "supportsShaderBarycentricCoordinates" => no, c"B16@0:8";
+             "areBarycentricCoordsSupported" => no, c"B16@0:8";
+             "supportsRaytracing" => no, c"B16@0:8";
++            "supportsRaytracingFromRender" => no, c"B16@0:8";
++            "supportsPrimitiveMotionBlur" => no, c"B16@0:8";
+             "supportsFunctionPointers" => no, c"B16@0:8";
++            "supportsFunctionPointersFromRender" => no, c"B16@0:8";
+             "supportsDynamicLibraries" => no, c"B16@0:8";
++            "supportsRenderDynamicLibraries" => no, c"B16@0:8";
++            "supportsQueryTextureLOD" => no, c"B16@0:8";
+             "supports32BitFloatFiltering" => yes, c"B16@0:8";
+             "supportsBCTextureCompression" => supports_bc, c"B16@0:8";
+             "supportsPullModelInterpolation" => no, c"B16@0:8";
+@@ -239,6 +245,8 @@ pub fn bootstrap() {
              "newBufferWithLength:options:" => new_buffer, c"@32@0:8Q16Q24";
              "newBufferWithBytes:length:options:" => new_buffer_with_bytes, c"@40@0:8^v16Q24Q32";
              "newTextureWithDescriptor:" => new_texture, c"@24@0:8@16";
@@ -8262,7 +8799,17 @@ index e3039156..66d1ac97 100644
              "newSamplerStateWithDescriptor:" => new_sampler_state, c"@24@0:8@16";
              "newDepthStencilStateWithDescriptor:" => new_depth_stencil_state, c"@24@0:8@16";
              "newDefaultLibrary" => new_default_library, c"@16@0:8";
-@@ -260,6 +263,8 @@ pub fn bootstrap() {
+@@ -246,6 +254,9 @@ pub fn bootstrap() {
+             "newLibraryWithFile:error:" => new_library_with_file, c"@32@0:8@16^@24";
+             "newLibraryWithURL:error:" => new_library_with_url, c"@32@0:8@16^@24";
+             "newLibraryWithSource:options:error:" => new_library_with_source, c"@40@0:8@16@24^@32";
++            "newBinaryArchiveWithDescriptor:error:" => unsupported_with_error, c"@32@0:8@16^@24";
++            "newDynamicLibrary:error:" => unsupported_with_error, c"@32@0:8@16^@24";
++            "newDynamicLibraryWithURL:error:" => unsupported_with_error, c"@32@0:8@16^@24";
+             "newLibraryWithSource:options:completionHandler:" => compile::new_library_with_source,
+                 c"v40@0:8@16@24@?32";
+             "newRenderPipelineStateWithDescriptor:completionHandler:" => compile::new_render_pipeline,
+@@ -260,6 +271,8 @@ pub fn bootstrap() {
                  c"@32@0:8@16^@24";
              "newRenderPipelineStateWithDescriptor:error:" => new_render_pipeline,
                  c"@32@0:8@16^@24";
@@ -8271,6 +8818,18 @@ index e3039156..66d1ac97 100644
              "currentAllocatedSize" => current_allocated_size, c"Q16@0:8";
              "newFence" => new_fence, c"@16@0:8";
              "newEvent" => new_event, c"@16@0:8";
+@@ -277,6 +290,11 @@ pub fn bootstrap() {
+             "device" => fence_device, c"@16@0:8";
+             "dealloc" => fence_dealloc, c"v16@0:8";
+         });
++        let binary_archive_desc = object::register::<()>(c"MTLBinaryArchiveDescriptor");
++        methods!(binary_archive_desc, {
++            "url" => nil, c"@16@0:8";
++            "setUrl:" => no_op, c"v24@0:8@16";
++        });
+         methods!(library_class, {
+             "dealloc" => library_dealloc, c"v16@0:8";
+             "newFunctionWithName:" => new_function_with_name, c"@24@0:8@16";
 diff --git a/crates/metal/src/native.rs b/crates/metal/src/native.rs
 index 5fcab840..de65220b 100644
 --- a/crates/metal/src/native.rs
@@ -8484,10 +9043,64 @@ index dd652b28..f1179485 100644
      });
      for selector in [
 diff --git a/crates/metal/src/present.rs b/crates/metal/src/present.rs
-index e4884938..9f355000 100644
+index e4884938..79224a32 100644
 --- a/crates/metal/src/present.rs
 +++ b/crates/metal/src/present.rs
-@@ -1215,8 +1215,9 @@ fn submit_owned_readback(
+@@ -128,6 +128,13 @@ impl CachedSlot {
+     }
+ }
+ 
++/// Minimum interval between consecutive drawables vended to a hidden layer.
++/// When a view is hidden, `enqueue_swapchain` completes its drawable
++/// immediately without waiting for swapchain VSync; without pacing here, a
++/// background render loop can spin at ~1000 Hz and saturate Vulkan for all
++/// visible windows.
++const HIDDEN_VEND_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
++
+ /// The drawable ring a layer currently vends, remade when its description
+ /// changes. Cache references keep every slot alive while it is reusable.
+ struct Cached {
+@@ -136,6 +143,7 @@ struct Cached {
+     height: u32,
+     pixel_format: u64,
+     stale: bool,
++    last_hidden_vend: Option<std::time::Instant>,
+     slots: Vec<CachedSlot>,
+ }
+ 
+@@ -225,6 +233,7 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
+                 height,
+                 pixel_format,
+                 stale: false,
++                last_hidden_vend: None,
+                 slots,
+             });
+             cache.len() - 1
+@@ -237,6 +246,23 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
+             && (entry.width, entry.height, entry.pixel_format) == (width, height, pixel_format)
+     };
+     debug_assert!(matches(&cache[at]));
++    // SAFETY: a `CAMetalLayer` this runtime made.
++    let view = unsafe { appkit::layer::view_of(receiver) };
++    if appkit::view::is_hidden_or_has_hidden_ancestor(view) {
++        let now = std::time::Instant::now();
++        let wait = cache[at]
++            .last_hidden_vend
++            .map(|last| HIDDEN_VEND_INTERVAL.saturating_sub(now.saturating_duration_since(last)))
++            .unwrap_or(std::time::Duration::ZERO);
++        if !wait.is_zero() {
++            drop(cache);
++            std::thread::sleep(wait);
++            cache = CACHE.0.lock().expect("drawable cache");
++        }
++        if let Some(entry) = cache.iter_mut().find(|entry| matches(entry)) {
++            entry.last_hidden_vend = Some(std::time::Instant::now());
++        }
++    }
+     let deadline = (send_flag(receiver, "allowsNextDrawableTimeout") != 0)
+         .then(|| std::time::Instant::now() + NEXT_DRAWABLE_TIMEOUT);
+     let Some((_cache, drawable)) = vend(
+@@ -1215,8 +1241,9 @@ fn submit_owned_readback(
      image: vk::Image,
      width: u32,
      height: u32,
@@ -8498,7 +9111,7 @@ index e4884938..9f355000 100644
  
      let staging = match gpu.create_buffer(bytes) {
          Ok(buffer) => buffer,
-@@ -1323,9 +1324,17 @@ fn present_inner(drawable: Id) {
+@@ -1323,9 +1350,17 @@ fn present_inner(drawable: Id) {
  
      let width = texture.image.width;
      let height = texture.image.height;
@@ -8518,7 +9131,7 @@ index e4884938..9f355000 100644
      });
      match result {
          Err(reason) => gpu::trace(format!("presentation readback failed: {reason}")),
-@@ -1340,7 +1349,7 @@ fn present_inner(drawable: Id) {
+@@ -1340,7 +1375,7 @@ fn present_inner(drawable: Id) {
              };
              gpu::milestone("presented frame");
              crate::stats::frame();
@@ -8527,7 +9140,7 @@ index e4884938..9f355000 100644
              if let Some(window) = window
                  && let Some(properties) = sdl3::video::presentation_window(window)
              {
-@@ -1393,7 +1402,73 @@ fn drawable_frame(layer: Id, image: &gpu::GpuImage) -> Option<appkit::view::Fram
+@@ -1393,7 +1428,73 @@ fn drawable_frame(layer: Id, image: &gpu::GpuImage) -> Option<appkit::view::Fram
  /// or remote session has no other way to see it. `ROSEMARY_FRAME_INTERVAL`
  /// says how many frames to skip between files; the default keeps a run's
  /// output to a few files a second rather than one per frame.
@@ -8602,7 +9215,7 @@ index e4884938..9f355000 100644
      use std::sync::atomic::{AtomicU64, Ordering};
  
      let Some(directory) = std::env::var_os("ROSEMARY_FRAME_OUT") else {
-@@ -1413,17 +1488,19 @@ fn dump_frame(pixels: &[u8], width: u32, height: u32, format: vk::Format) {
+@@ -1413,17 +1514,19 @@ fn dump_frame(pixels: &[u8], width: u32, height: u32, format: vk::Format) {
      if std::fs::create_dir_all(&directory).is_err() {
          return;
      }
@@ -8632,7 +9245,7 @@ index e4884938..9f355000 100644
  }
  
  /// Source interval surviving both physical SDL bounds and the smaller logical
-@@ -1534,9 +1611,11 @@ fn blit_to_window(
+@@ -1534,9 +1637,11 @@ fn blit_to_window(
              return blanked;
          };
          let count = columns - first_column;
@@ -8646,7 +9259,7 @@ index e4884938..9f355000 100644
                  continue;
              };
              let target = (top + row as i64) as usize * surface.pitch as usize
-@@ -1544,6 +1623,27 @@ fn blit_to_window(
+@@ -1544,6 +1649,27 @@ fn blit_to_window(
              // SAFETY: SDL reported `pitch` bytes for each of `height` rows, and
              // `visible` kept every write below inside the surface's row.
              let to = unsafe { surface.pixels.add(target) };
@@ -8674,7 +9287,7 @@ index e4884938..9f355000 100644
              if !swap_red_and_blue {
                  // SAFETY: `count * 4` bytes, from a slice of that length into
                  // the visible part of the row.
-@@ -1658,6 +1758,7 @@ pub(crate) fn install() {
+@@ -1658,6 +1784,7 @@ pub(crate) fn install() {
      appkit::event::add_modal_presentation_hook(flush_readbacks);
      appkit::window::add_destroy_hook(forget_window);
      appkit::window::add_destroy_hook(appkit::view::forget_metal_scene);
@@ -8682,7 +9295,15 @@ index e4884938..9f355000 100644
      object::register::<Drawable>(c"RosemaryCAMetalDrawable");
      let drawable = objc::class::lookup(c"RosemaryCAMetalDrawable").expect("just registered");
      methods!(drawable, {
-@@ -3702,7 +3803,14 @@ fn failed_readback_fence_wait_retains_texture_and_buffer_past_drawable_release()
+@@ -3310,6 +3437,7 @@ mod drawable_pool_tests {
+             height: 128,
+             pixel_format: 80,
+             stale: false,
++            last_hidden_vend: None,
+             slots: vec![CachedSlot {
+                 drawable: 1,
+                 state: SlotState::Submitted,
+@@ -3702,7 +3830,14 @@ fn failed_readback_fence_wait_retains_texture_and_buffer_past_drawable_release()
      let texture = crate::resource::drawable_texture(gpu, image, 80);
      assert!(!texture.is_null());
      gpu.inject_immediate_wait_failure_for_test();
@@ -8698,7 +9319,7 @@ index e4884938..9f355000 100644
          .err()
          .expect("injected post-submit failed wait");
      assert!(error.contains("injected immediate fence wait error"));
-@@ -3735,3 +3843,28 @@ fn failed_readback_fence_wait_retains_texture_and_buffer_past_drawable_release()
+@@ -3735,3 +3870,28 @@ fn failed_readback_fence_wait_retains_texture_and_buffer_past_drawable_release()
      );
      assert_eq!(gpu.immediate_quarantine_count_for_test(), 0);
  }
@@ -13994,9 +14615,18 @@ index 4fd7dba4..0eca8ba0 100644
          crate::interpose::apply(&mut report, &mut memory).map_err(|e| VmError::Load {
              path: path.to_string(),
 diff --git a/crates/rosemary/src/frameworks.rs b/crates/rosemary/src/frameworks.rs
-index 6f1297e7..471a7bbc 100644
+index 6f1297e7..475c13ac 100644
 --- a/crates/rosemary/src/frameworks.rs
 +++ b/crates/rosemary/src/frameworks.rs
+@@ -87,7 +87,7 @@ static FRAMEWORKS: &[Framework] = &[
+     Framework {
+         leaf: "Foundation",
+         version: 'C',
+-        umbrellas: &[],
++        umbrellas: &["UserNotifications"],
+         provide: Some(foundation::provide),
+         data: Some(foundation::data_symbols),
+         symbol: Some(foundation::symbol),
 @@ -187,9 +187,9 @@ static FRAMEWORKS: &[Framework] = &[
      Framework {
          leaf: "AppKit",
@@ -14781,6 +15411,31 @@ index 83889038..52dfd0c5 100644
 +        }
 +    }
  }
+diff --git a/crates/rosemary/src/shims/stackprobe.rs b/crates/rosemary/src/shims/stackprobe.rs
+index e909ea18..43035c3c 100644
+--- a/crates/rosemary/src/shims/stackprobe.rs
++++ b/crates/rosemary/src/shims/stackprobe.rs
+@@ -37,7 +37,11 @@ fn probe_at(symbol: &str, rsp: u64, distance: u64, mem: &mut dyn GuestMemory) ->
+ pub type Shim = crate::shims::Shim;
+ 
+ pub fn shim_for(name: &str) -> Option<Shim> {
+-    (name == "___chkstk_darwin").then_some(bind!("___chkstk_darwin" => chkstk))
++    match name {
++        "___chkstk_darwin" => Some(bind!("___chkstk_darwin" => chkstk)),
++        "____chkstk_darwin" => Some(bind!("____chkstk_darwin" => chkstk)),
++        _ => None,
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -64,6 +68,7 @@ mod tests {
+     #[test]
+     fn preserves_the_size_in_rax_and_claims_the_macho_spelling() {
+         assert!(shim_for("___chkstk_darwin").is_some());
++        assert!(shim_for("____chkstk_darwin").is_some());
+         let mut ctx = RegisterContext::new();
+         ctx.rax = 8192;
+         ctx.rsp = 0x20_000;
 diff --git a/crates/videotoolbox/Cargo.toml b/crates/videotoolbox/Cargo.toml
 index 125b605e..68ac5696 100644
 --- a/crates/videotoolbox/Cargo.toml
@@ -14796,7 +15451,7 @@ index 125b605e..68ac5696 100644
  [lints]
  workspace = true
 diff --git a/crates/videotoolbox/src/compression.rs b/crates/videotoolbox/src/compression.rs
-index 1f27af51..3aac247d 100644
+index 1f27af51..94f9e4c3 100644
 --- a/crates/videotoolbox/src/compression.rs
 +++ b/crates/videotoolbox/src/compression.rs
 @@ -1,34 +1,190 @@
@@ -14994,7 +15649,7 @@ index 1f27af51..3aac247d 100644
      (
          "_kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder",
          "EnableHardwareAcceleratedVideoDecoder",
-@@ -37,9 +193,655 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
+@@ -37,9 +193,800 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
          "_kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder",
          "RequireHardwareAcceleratedVideoDecoder",
      ),
@@ -15053,6 +15708,96 @@ index 1f27af51..3aac247d 100644
 +    reader: Option<JoinHandle<()>>,
 +}
 +
++/// Host `ffmpeg` H.264 encoder backend chosen once per process.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum H264Backend {
++    Nvenc,
++    Vaapi,
++    Libx264,
++}
++
++/// Minimum dimensions for hardware encoders (NVENC requires >= 145x49 on many
++/// NVIDIA generations; VAAPI varies by driver). Smaller test/thumbnail frames
++/// stay on `libx264`.
++const HW_ENCODE_MIN_DIM: usize = 160;
++
++fn probe_ffmpeg_encoder(args: &[&str]) -> bool {
++    Command::new("ffmpeg")
++        .args(args)
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .output()
++        .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
++}
++
++fn select_h264_backend(width: usize, height: usize) -> H264Backend {
++    if width < HW_ENCODE_MIN_DIM
++        || height < HW_ENCODE_MIN_DIM
++        || std::env::var_os("ROSEMARY_VT_SOFTWARE").is_some_and(|v| v != "0")
++    {
++        return H264Backend::Libx264;
++    }
++    static DETECTED: OnceLock<H264Backend> = OnceLock::new();
++    *DETECTED.get_or_init(|| {
++        if probe_ffmpeg_encoder(&[
++            "-loglevel",
++            "error",
++            "-f",
++            "lavfi",
++            "-i",
++            "color=c=black:s=256x256:d=0.04:r=25",
++            "-frames:v",
++            "1",
++            "-c:v",
++            "h264_nvenc",
++            "-preset",
++            "p4",
++            "-tune",
++            "ll",
++            "-bf",
++            "0",
++            "-aud",
++            "1",
++            "-pix_fmt",
++            "yuv420p",
++            "-f",
++            "h264",
++            "pipe:1",
++        ]) {
++            return H264Backend::Nvenc;
++        }
++        if std::path::Path::new("/dev/dri/renderD128").exists()
++            && probe_ffmpeg_encoder(&[
++                "-loglevel",
++                "error",
++                "-vaapi_device",
++                "/dev/dri/renderD128",
++                "-f",
++                "lavfi",
++                "-i",
++                "color=c=black:s=256x256:d=0.04:r=25",
++                "-frames:v",
++                "1",
++                "-vf",
++                "format=nv12,hwupload",
++                "-c:v",
++                "h264_vaapi",
++                "-bf",
++                "0",
++                "-aud",
++                "1",
++                "-f",
++                "h264",
++                "pipe:1",
++            ])
++        {
++            return H264Backend::Vaapi;
++        }
++        H264Backend::Libx264
++    })
++}
++
 +struct CompressionSession {
 +    width: usize,
 +    height: usize,
@@ -15063,6 +15808,8 @@ index 1f27af51..3aac247d 100644
 +    invalidated: bool,
 +    shared: Arc<CallbackShared>,
 +    pipe: Mutex<Option<RunningPipe>>,
++    /// Reused YUV420p frame buffer to avoid multi-megabyte allocations per frame.
++    scratch: Mutex<Vec<u8>>,
 +}
 +
 +impl CompressionSession {
@@ -15077,10 +15824,13 @@ index 1f27af51..3aac247d 100644
 +            .unwrap_or(30.0);
 +        let size_arg = format!("{}x{}", self.width, self.height);
 +        let fps_arg = format!("{fps:.3}");
++        let backend = select_h264_backend(self.width, self.height);
 +        let mut cmd = Command::new("ffmpeg");
++        cmd.args(["-loglevel", "error"]);
++        if backend == H264Backend::Vaapi {
++            cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
++        }
 +        cmd.args([
-+            "-loglevel",
-+            "error",
 +            "-f",
 +            "rawvideo",
 +            "-pix_fmt",
@@ -15091,19 +15841,55 @@ index 1f27af51..3aac247d 100644
 +            &fps_arg,
 +            "-i",
 +            "pipe:0",
-+            "-c:v",
-+            "libx264",
-+            "-preset",
-+            "veryfast",
-+            "-tune",
-+            "zerolatency",
-+            "-bf",
-+            "0",
-+            "-pix_fmt",
-+            "yuv420p",
-+            "-x264-params",
-+            "aud=1:repeat-headers=1",
 +        ]);
++        match backend {
++            H264Backend::Nvenc => {
++                cmd.args([
++                    "-c:v",
++                    "h264_nvenc",
++                    "-preset",
++                    "p4",
++                    "-tune",
++                    "ll",
++                    "-bf",
++                    "0",
++                    "-forced-idr",
++                    "1",
++                    "-aud",
++                    "1",
++                    "-pix_fmt",
++                    "yuv420p",
++                ]);
++            }
++            H264Backend::Vaapi => {
++                cmd.args([
++                    "-vf",
++                    "format=nv12,hwupload",
++                    "-c:v",
++                    "h264_vaapi",
++                    "-bf",
++                    "0",
++                    "-aud",
++                    "1",
++                ]);
++            }
++            H264Backend::Libx264 => {
++                cmd.args([
++                    "-c:v",
++                    "libx264",
++                    "-preset",
++                    "veryfast",
++                    "-tune",
++                    "zerolatency",
++                    "-bf",
++                    "0",
++                    "-pix_fmt",
++                    "yuv420p",
++                    "-x264-params",
++                    "aud=1:repeat-headers=1",
++                ]);
++            }
++        }
 +        if let Some(bps) = self.bitrate.filter(|&b| b > 0) {
 +            cmd.args(["-b:v", &bps.to_string()]);
 +        }
@@ -15418,11 +16204,12 @@ index 1f27af51..3aac247d 100644
 +    }
 +}
 +
-+fn pixel_buffer_to_yuv420p(
++fn pixel_buffer_to_yuv420p_into(
 +    image_buffer: CFTypeRef,
 +    dst_w: usize,
 +    dst_h: usize,
-+) -> Result<Vec<u8>, OSStatus> {
++    out: &mut Vec<u8>,
++) -> Result<(), OSStatus> {
 +    if image_buffer.is_null() {
 +        return Err(kVTParameterErr);
 +    }
@@ -15448,12 +16235,15 @@ index 1f27af51..3aac247d 100644
 +    let uv_w = dst_w / 2;
 +    let uv_h = dst_h / 2;
 +    let uv_size = uv_w * uv_h;
-+    let mut out = vec![0u8; y_size + uv_size * 2];
-+    // Neutral chroma (128) for any padded pixels.
-+    out[y_size..].fill(128);
++    out.resize(y_size + uv_size * 2, 0);
 +
 +    let copy_w = src_w.min(dst_w);
 +    let copy_h = src_h.min(dst_h);
++    if copy_w < dst_w || copy_h < dst_h {
++        out[..y_size].fill(0);
++        // Neutral chroma (128) for any padded pixels.
++        out[y_size..].fill(128);
++    }
 +
 +    if planar && (fmt == PIXFMT_420V || fmt == PIXFMT_420F) && planes >= 2 {
 +        let y_base = unsafe { CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0) } as *const u8;
@@ -15481,7 +16271,7 @@ index 1f27af51..3aac247d 100644
 +                v_dst[col] = src_row[col * 2 + 1];
 +            }
 +        }
-+        return Ok(out);
++        return Ok(());
 +    }
 +
 +    if planar && (fmt == PIXFMT_Y420 || fmt == PIXFMT_F420) && planes >= 3 {
@@ -15507,7 +16297,7 @@ index 1f27af51..3aac247d 100644
 +            u_plane[row * uv_w..row * uv_w + src_uv_w].copy_from_slice(su);
 +            v_plane[row * uv_w..row * uv_w + src_uv_w].copy_from_slice(sv);
 +        }
-+        return Ok(out);
++        return Ok(());
 +    }
 +
 +    // Packed 32-bit RGB formats (BGRA, RGBA, ARGB) -> BT.709 limited-range YUV420p.
@@ -15568,6 +16358,16 @@ index 1f27af51..3aac247d 100644
 +            v_plane[idx] = v.clamp(0, 255) as u8;
 +        }
 +    }
++    Ok(())
++}
++
++fn pixel_buffer_to_yuv420p(
++    image_buffer: CFTypeRef,
++    dst_w: usize,
++    dst_h: usize,
++) -> Result<Vec<u8>, OSStatus> {
++    let mut out = Vec::new();
++    pixel_buffer_to_yuv420p_into(image_buffer, dst_w, dst_h, &mut out)?;
 +    Ok(out)
 +}
 +
@@ -15650,7 +16450,7 @@ index 1f27af51..3aac247d 100644
  #[repr(C)]
  pub struct VTDecompressionOutputCallbackRecord {
      pub decompression_output_callback: Option<unsafe extern "C" fn()>,
-@@ -82,8 +884,482 @@ pub unsafe extern "C" fn VTDecompressionSessionCanAcceptFormatDescription(
+@@ -82,8 +1029,486 @@ pub unsafe extern "C" fn VTDecompressionSessionCanAcceptFormatDescription(
      false
  }
  
@@ -15702,6 +16502,7 @@ index 1f27af51..3aac247d 100644
 +            format_desc: Mutex::new(0),
 +        }),
 +        pipe: Mutex::new(None),
++        scratch: Mutex::new(Vec::new()),
 +    };
 +    let obj = corefoundation::boxed::make(compression_session_class(), session);
 +    if obj.is_null() {
@@ -15747,10 +16548,12 @@ index 1f27af51..3aac247d 100644
 +    if let Err(status) = s.ensure_started() {
 +        return status;
 +    }
-+    let frame = match pixel_buffer_to_yuv420p(imageBuffer as CFTypeRef, s.width, s.height) {
-+        Ok(f) => f,
-+        Err(status) => return status,
-+    };
++    let mut scratch = s.scratch.lock().unwrap_or_else(|e| e.into_inner());
++    if let Err(status) =
++        pixel_buffer_to_yuv420p_into(imageBuffer as CFTypeRef, s.width, s.height, &mut scratch)
++    {
++        return status;
++    }
 +    s.shared
 +        .pending
 +        .lock()
@@ -15763,11 +16566,12 @@ index 1f27af51..3aac247d 100644
 +    let write_res = {
 +        let mut guard = s.pipe.lock().unwrap_or_else(|e| e.into_inner());
 +        if let Some(stdin) = guard.as_mut().and_then(|p| p.stdin.as_mut()) {
-+            stdin.write_all(&frame).and_then(|_| stdin.flush())
++            stdin.write_all(&scratch)
 +        } else {
 +            return kVTInvalidSessionErr;
 +        }
 +    };
++    drop(scratch);
 +    if write_res.is_err() {
 +        return kVTInvalidSessionErr;
 +    }
@@ -16133,7 +16937,7 @@ index 1f27af51..3aac247d 100644
          "VTDecompressionSessionCreate" => VTDecompressionSessionCreate,
          "VTDecompressionSessionDecodeFrame" => VTDecompressionSessionDecodeFrame,
          "VTDecompressionSessionInvalidate" => VTDecompressionSessionInvalidate,
-@@ -91,3 +1367,230 @@ exports::exports! {
+@@ -91,3 +1516,333 @@ exports::exports! {
          "VTDecompressionSessionCanAcceptFormatDescription" => VTDecompressionSessionCanAcceptFormatDescription,
      }
  }
@@ -16314,6 +17118,109 @@ index 1f27af51..3aac247d 100644
 +        assert_eq!(capture.pts_values, vec![0, 1000, 2000]);
 +        assert!(capture.has_sps_pps, "format description must expose H.264 SPS/PPS");
 +        assert!(capture.byte_lengths.iter().all(|&l| l > 4));
++    }
++
++    #[test]
++    fn h264_compression_session_encodes_hd_frames_with_selected_backend() {
++        if !ffmpeg_available() {
++            return;
++        }
++        corefoundation::bootstrap();
++
++        #[derive(Default)]
++        struct Capture {
++            pts_values: Vec<i64>,
++            has_sps_pps: bool,
++        }
++
++        unsafe extern "C" fn on_frame(
++            ref_con: *mut c_void,
++            _source_ref_con: *mut c_void,
++            status: OSStatus,
++            _info_flags: VTEncodeInfoFlags,
++            sample: CMSampleBufferRef,
++        ) {
++            assert_eq!(status, 0);
++            assert!(!sample.is_null());
++            let cap = unsafe { &mut *(ref_con as *mut Capture) };
++            let pts = unsafe { CMSampleBufferGetPresentationTimeStamp(sample) };
++            let fmt = unsafe { CMSampleBufferGetFormatDescription(sample) };
++            let mut sps_ptr = std::ptr::null();
++            let mut sps_len = 0usize;
++            let mut count = 0usize;
++            let mut nal_len = 0i32;
++            if unsafe {
++                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
++                    fmt,
++                    0,
++                    &mut sps_ptr,
++                    &mut sps_len,
++                    &mut count,
++                    &mut nal_len,
++                )
++            } == 0
++                && count >= 2
++                && nal_len == 4
++                && sps_len > 0
++            {
++                cap.has_sps_pps = true;
++            }
++            cap.pts_values.push(pts.value);
++        }
++
++        let mut capture = Capture::default();
++        let mut session: VTCompressionSessionRef = std::ptr::null_mut();
++        assert_eq!(
++            unsafe {
++                VTCompressionSessionCreate(
++                    std::ptr::null(),
++                    320,
++                    180,
++                    H264,
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    on_frame as *const c_void,
++                    (&mut capture as *mut Capture).cast(),
++                    &mut session,
++                )
++            },
++            0
++        );
++        let mut pb: CFTypeRef = std::ptr::null();
++        assert_eq!(
++            unsafe { CVPixelBufferCreate(std::ptr::null(), 320, 180, PIXFMT_BGRA, std::ptr::null(), &mut pb) },
++            0
++        );
++        for i in 0..3 {
++            let pts = coremedia::CMTimeMake(i * 1000, 30000);
++            let dur = coremedia::CMTimeMake(1000, 30000);
++            assert_eq!(
++                unsafe {
++                    VTCompressionSessionEncodeFrame(
++                        session,
++                        pb as *mut c_void,
++                        pts,
++                        dur,
++                        std::ptr::null(),
++                        std::ptr::null_mut(),
++                        std::ptr::null_mut(),
++                    )
++                },
++                0
++            );
++        }
++        assert_eq!(
++            unsafe { VTCompressionSessionCompleteFrames(session, coremedia::CMTimeMake(0, 1)) },
++            0
++        );
++        unsafe {
++            VTCompressionSessionInvalidate(session);
++            corefoundation::api::CFRelease(pb);
++            corefoundation::api::CFRelease(session as CFTypeRef);
++        }
++        assert_eq!(capture.pts_values, vec![0, 1000, 2000]);
++        assert!(capture.has_sps_pps, "HD backend must emit H.264 SPS/PPS");
 +    }
 +
 +    #[test]

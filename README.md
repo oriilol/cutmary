@@ -10,16 +10,16 @@ The x86_64 AppImage and Flatpak package Cutmary, patched Rosemary and 7-Zip. Cut
 
 ### Try the AppImage
 
-Keep the file at a stable path, make it executable and open it. The host needs GTK 4.12+, Libadwaita 1.5+, `xdg-utils`, SDL3, turbojpeg, WebP, Vulkan with a GPU driver, libcurl and zlib. Where FUSE is unavailable, start with `APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.1.0-x86_64.AppImage`.
+Keep the file at a stable path, make it executable and open it. The host needs GTK 4.12+, Libadwaita 1.5+, `xdg-utils`, SDL3, turbojpeg, WebP, Vulkan with a GPU driver, libcurl, zlib, and `ffmpeg` (for H.264 video export, with NVENC or VA-API hardware acceleration when supported). Where FUSE is unavailable, start with `APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.2.0-x86_64.AppImage`.
 
 1. Leave **Runner** set to **Auto-detected** in Settings to use the packaged runtime.
-2. From **Home**, choose **Install CapCut** to download the official DMG, or **Use local .dmg…** to select your own. The version tested below is 9.8.0.4799. The online installer follows the current download.
+2. From **Home**, choose **Install CapCut** to download the official DMG, or **Use local .dmg…** to select your own. Tested with CapCut 9.8.0.4799 and 9.9.0.4841. The online installer follows the current download.
 3. Choose **Launch**. Cutmary clears stale zero-byte draft locks with CapCut closed. Use **Show Logs** to inspect a launch or **Stop** to end the session.
 4. In CapCut, choose **Sign in**. Finish in the browser and allow **Open CapCut** when prompted. Cutmary registers `capcut://` on launch and forwards the link to the running session. The browser may ask you to approve opening the external app.
 
 ### Try the Flatpak or Arch package
 
-Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.1.0-x86_64.flatpak`. It uses the GNOME 50 runtime. Cutmary starts the included Rosemary on the host, which provides glibc 2.39 or newer and the graphics and media libraries. Browser sign-in uses `xdg-mime` from the host's `xdg-utils` package.
+Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.2.0-x86_64.flatpak`. It uses the GNOME 50 runtime. Cutmary starts the included Rosemary on the host, which provides glibc 2.39 or newer and the graphics and media libraries. Browser sign-in uses `xdg-mime` from the host's `xdg-utils` package.
 
 Install the Arch package with `sudo pacman -U ./cutmary-git-*.pkg.tar.zst`. Select the patched Rosemary executable in **Settings → Runtime (Rosemary)** or put it on PATH.
 
@@ -44,17 +44,27 @@ ROSEMARY_BIN="$PWD/work/rosemary-src/target/release/rosemary" \
 
 The build writes `dist/Cutmary-<version>-x86_64.AppImage`. Set `SEVENZZ_BIN` if the official `7zz` executable is outside your PATH. [Launcher settings and packaging instructions](launcher/README.md)
 
+## What's new in 0.2.0
+
+- **Native fractional HiDPI rendering**: Crisp native-resolution rendering on fractional Wayland scales (e.g. 2560×1440 at 1.25×) with automatic Metal layer `contentsScale` synchronization (`ROSEMARY_NO_FRACTIONAL_HIDPI=1` to opt out).
+- **Hardware-accelerated H.264 export**: VideoToolbox compression automatically selects `h264_nvenc` (NVIDIA) or `h264_vaapi` (AMD / Intel) with transparent fallback to `libx264` (`ROSEMARY_VT_SOFTWARE=1` forces software encoding), plus the `____chkstk_darwin` x86_64 stack-probe export required by `libcccreator.dylib`.
+- **Linux XDG user folders & desktop notifications**: File dialogs and standard macOS user folders (`Desktop`, `Downloads`, `Documents`, `Pictures`, `Music`, and `Videos` for Save/Movies panels) map directly to your real Linux XDG directories while keeping CapCut projects intact inside the prefix (`ROSEMARY_ISOLATE_USER_DIRS=1` to isolate). `UserNotifications.framework` and `NSUserNotificationCenter` bridge local notifications directly to native Linux desktop notifications (`notify-send` / D-Bus; `ROSEMARY_NO_NOTIFICATIONS=1` to mute).
+- **Wayland window, modal & Flutter/Lynx input fixes**: Restored the editor maximize button (`NSWindowStyleMaskResizable` updates after show), fixed `NSWindow -orderWindow:relativeTo:` and floating overlay (`EditPilot`) focus ping-pong with `SDL_MOUSE_FOCUS_CLICKTHROUGH=1`, stacked nested `NSApplication` modal sessions, wired `NSViewController` into the responder chain, and fixed flipped `NSView -convertPointToBacking:` Y-axis sign so Lynx/Flutter modals (such as the Pro-feature prompt) receive clicks accurately.
+- **Responsiveness & runtime fixes**: Cached case-insensitive directory lookups (eliminating multi-second Btrfs/filesystem stalls on large asset caches), pooled Metal command-buffer staging buffers, 60 Hz pacing for hidden `CAMetalLayer` views (preventing ~1000 FPS GPU saturation), Metal 3 capability queries (`PSOCacheOpt` crash fix), CEF `vDSP` FFT/vector ops, in-process `ioreg`/`sw_vers`/`IOPlatformExpertDevice` emulation, and fixed volume free-space reporting for cloud downloads.
+- **Clean session exit detection**: Closing CapCut normally no longer triggers a false crash notification in Cutmary when CapCut exits via `SIGKILL` after Qt teardown.
+
 ## Current status
 
-CapCut 9.8.0.4799 was verified on 30 November 2026 on CachyOS x86_64 with KDE Plasma Wayland at 2560×1440 and 1.25× scale, using an NVIDIA GeForce RTX 5060 Ti.
+Verified on CachyOS x86_64 with KDE Plasma Wayland at 2560×1440 and 1.25× scale, using an NVIDIA GeForce RTX 5060 Ti (CapCut 9.8.0.4799 on 30 November 2026 and CapCut 9.9.0.4841 on 2–3 December 2026).
 
 | Workflow | Result on this system |
 | --- | --- |
-| Start CapCut and open a project | Home and editor render at 1.25× scale. Maximizing the editor fills the window. |
+| Start CapCut and open a project | Home and editor render natively at 2560×1440 (1.25× fractional scale). Maximizing the editor fills the window. |
 | Import and edit media | Photos and MP4 videos import, preview and play on the timeline. SDF text and effects render. |
 | Play media from Library | Photos and videos load and play. |
 | Open Wayland menus and popups | Context menus, export dropdowns and timeline drag tooltips work. |
-| Export H.264 MP4 | The Export dialog accepts settings and writes an H.264 MP4. |
+| File dialogs & default folders | Open/Save panels default to real Linux XDG folders (`Videos`, `Desktop`, `Downloads`, `Documents`, `Pictures`, `Music`). |
+| Export H.264 MP4 | Export uses GPU hardware encoding (`h264_nvenc` / `h264_vaapi`) with automatic `libx264` fallback. |
 | Sign in with a Pro account | The CEF dialog opens the browser and the `capcut://` callback completes sign-in. |
 | Open the Pro subscription window | **Subscription Service** renders and closes cleanly. |
 
@@ -66,11 +76,11 @@ All Rosemary modifications live as five clean, auditable patches in [`patches/`]
 
 ```
 patches/
-├── 01-darwin-gcd-mach-net-sandbox.patch   # GCD barriers/queues/sources, OSAtomic, kevent64, Mach traps/exception ports, DNS/notifyd, __sandbox_ms
-├── 02-cf-foundation-iokit-coretext.patch  # Per-thread NSRunLoop fix, NSString/NSData/NSBundle/NSTimeZone, CFNotificationCenter, DiskArbitration, CoreText, IOKit
+├── 01-darwin-gcd-mach-net-sandbox.patch   # GCD barriers/queues/sources, OSAtomic, kevent64, Mach traps/exception ports, DNS/notifyd, __sandbox_ms, kern.uuid, in-process ioreg/sw_vers, cached case-folding
+├── 02-cf-foundation-iokit-coretext.patch  # Per-thread NSRunLoop fix, NSString/NSData/NSBundle/NSTimeZone, CFNotificationCenter, volume capacity keys, XDG user dirs, DiskArbitration, CoreText, IOKit platform service
 ├── 03-security-tls-codesign.patch         # Real LC_CODE_SIGNATURE CodeDirectory parser (SecCodeCopySigningInformation), SSL SecTrust + 48-byte CSSM evidence
-├── 04-appkit-coregraphics-globals.patch   # NSColor/NSWorkspace/CoreGraphics/ImageIO/LaunchServices/Carbon HotKeys, 445 framework globals, fractional Wayland scale, titlebar accessories, QuickLook
-└── 05-media-pipeline-metal-corevideo-runtime.patch  # CVMetal/CVOpenGL texture caches, Accelerate (vImage/vDSP), AVFoundation/AudioToolbox, Metal reflection forms, MSL implicit argument locations, C++ unwinding for dlopen'ed images
+├── 04-appkit-coregraphics-globals.patch   # NSColor/NSWorkspace/CoreGraphics/ImageIO/LaunchServices/Carbon HotKeys, 445 framework globals, native fractional Wayland HiDPI, XDG open/save panels, titlebar accessories, QuickLook
+└── 05-media-pipeline-metal-corevideo-runtime.patch  # CVMetal/CVOpenGL texture caches, VideoToolbox NVENC/VA-API/x264 encoder, Accelerate (vImage/vDSP), AVFoundation/AudioToolbox, Metal staging buffer pooling & reflection, C++ unwinding for dlopen'ed images
 ```
 
 ### Technical Highlights
@@ -83,6 +93,8 @@ patches/
    Fixed Cronet TLS verification (`SecTrustGetResult` struct layout matching macOS LP64) and Chromium's `FileDescriptorWatcherPosix` crash by keeping the write end of `notifyd` pipes open in a global table until `notify_cancel`.
 4. **XNU-Accurate `task_get_exception_ports` Default Entry**
    ByteDance's `Parfait.framework` indexes `ports[count - 1]` unconditionally after `KERN_SUCCESS`. Matching XNU's behavior (returning 1 entry with `MACH_PORT_NULL` when no custom handler is registered) prevents an unsigned underflow (`0xFFFFFFFF`) `SIGBUS`.
+5. **Hardware VideoToolbox Encoding & Low-Overhead I/O (`crates/videotoolbox`, `crates/prefix`, `crates/metal`)**
+   VideoToolbox H.264 compression probes and caches `h264_nvenc` → `h264_vaapi` → `libx264` while reusing per-session YUV scratch buffers. Case-insensitive path lookups cache directory metadata (with an `AllLowercase` zero-map fast path for large hash caches), and Metal command-buffer snapshots recycle pooled staging buffers instead of creating/destroying Vulkan buffers every frame.
 
 ---
 
@@ -90,11 +102,11 @@ patches/
 
 - **OS:** Linux `x86_64` (tested on CachyOS / Arch Linux with KDE Plasma Wayland + XWayland)
 - **Toolchain:** Rust (`cargo` / `rustc`), `git`, `python3`, `curl`, `7zz` (7-Zip)
-- **System libraries:** SDL3, libcurl, zlib, turbojpeg, WebP and Vulkan with a GPU driver. The AppImage can use FUSE 3.
+- **System libraries & tools:** SDL3, libcurl, zlib, turbojpeg, WebP, Vulkan with a GPU driver, and `ffmpeg` (for H.264 export; GPU drivers with NVENC or VA-API enable hardware-accelerated export). The AppImage can use FUSE 3.
 
 On Arch Linux / CachyOS:
 ```bash
-sudo pacman -S --needed git rust curl 7zip python sdl3 zlib libjpeg-turbo libwebp vulkan-icd-loader gtk4 libadwaita xdg-utils fuse3
+sudo pacman -S --needed git rust curl 7zip python sdl3 zlib libjpeg-turbo libwebp vulkan-icd-loader gtk4 libadwaita xdg-utils fuse3 ffmpeg
 ```
 
 ---

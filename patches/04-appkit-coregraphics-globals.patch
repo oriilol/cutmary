@@ -23,6 +23,194 @@ index 89bdaa43..ddde8650 100644
  
  [lints]
  workspace = true
+diff --git a/crates/appkit/src/application.rs b/crates/appkit/src/application.rs
+index 6a903e5c..58c2d2c8 100644
+--- a/crates/appkit/src/application.rs
++++ b/crates/appkit/src/application.rs
+@@ -1153,9 +1153,26 @@ unsafe extern "C" fn request_user_attention(_receiver: Id, _sel: Sel, _kind: isi
+ 
+ unsafe extern "C" fn cancel_user_attention_request(_receiver: Id, _sel: Sel, _request: isize) {}
+ 
+-unsafe extern "C" fn modal_window(receiver: Id, _sel: Sel) -> Id {
+-    // SAFETY: an application.
+-    unsafe { (*(receiver as *const Application)).modal_window }
++struct ModalSession {
++    window: usize,
++    stopped: bool,
++    code: isize,
++}
++
++static MODAL_SESSIONS: Mutex<Vec<ModalSession>> = Mutex::new(Vec::new());
++
++unsafe extern "C" fn modal_window(_receiver: Id, _sel: Sel) -> Id {
++    MODAL_SESSIONS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .rev()
++        .find(|s| !s.stopped)
++        .or_else(|| {
++            // Fall back to the top session until `-endModalSession:` pops it.
++            None
++        })
++        .map_or(std::ptr::null_mut(), |s| s.window as Id)
+ }
+ 
+ /// `-_isRunningModal`, private but sent by Gecko: whether a modal session is
+@@ -1182,8 +1199,17 @@ mod modal_response {
+ unsafe extern "C" fn begin_modal_session(receiver: Id, _sel: Sel, window: Id) -> Id {
+     // SAFETY: an application.
+     let app = unsafe { &mut *(receiver as *mut Application) };
+-    app.modal_window = objc::arc::retain(window);
+-    app.modal_depth += 1;
++    let retained = objc::arc::retain(window);
++    {
++        let mut sessions = MODAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
++        sessions.push(ModalSession {
++            window: retained as usize,
++            stopped: false,
++            code: modal_response::STOP,
++        });
++        app.modal_window = retained;
++        app.modal_depth = sessions.len();
++    }
+     // Beginning a session is what puts the window on screen: Qt shows an
+     // application-modal dialog with this call alone and never orders it front.
+     if !window.is_null() {
+@@ -1207,27 +1233,49 @@ unsafe extern "C" fn begin_modal_session(receiver: Id, _sel: Sel, window: Id) ->
+ /// events, the main queue and the run loop's timers and sources, which a toolkit
+ /// spinning this call depends on - and answers `NSModalResponseContinue` while
+ /// the session is still open, so the caller loops; `-stopModal` closes it and the
+-/// next turn answers `NSModalResponseStop`. Answering `Stop` straight away would
+-/// make every modal dialog close before it was drawn, and answering `Continue`
+-/// for ever would make one that never closes.
+-unsafe extern "C" fn run_modal_session(receiver: Id, _sel: Sel, _session: Id) -> isize {
++/// next turn answers the stopped code.
++unsafe extern "C" fn run_modal_session(receiver: Id, _sel: Sel, session: Id) -> isize {
+     // SAFETY: an application.
+     unsafe { turn(receiver, MODAL_PANEL_MODE) };
+-    // SAFETY: an application.
+-    let app = unsafe { &*(receiver as *const Application) };
+-    match app.modal_depth > 0 {
+-        true => modal_response::CONTINUE,
+-        false => modal_response::STOP,
++    let sessions = MODAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
++    let entry = if !session.is_null() {
++        sessions.iter().rev().find(|s| s.window == session as usize)
++    } else {
++        sessions.last()
++    };
++    match entry {
++        Some(s) if !s.stopped => modal_response::CONTINUE,
++        Some(s) => s.code,
++        None => modal_response::STOP,
+     }
+ }
+ 
+-unsafe extern "C" fn end_modal_session(receiver: Id, _sel: Sel, _session: Id) {
++unsafe extern "C" fn end_modal_session(receiver: Id, _sel: Sel, session: Id) {
+     // SAFETY: an application.
+     let app = unsafe { &mut *(receiver as *mut Application) };
+-    app.modal_depth = app.modal_depth.saturating_sub(1);
+-    if app.modal_depth == 0 {
+-        objc::arc::release(app.modal_window);
+-        app.modal_window = std::ptr::null_mut();
++    let popped = {
++        let mut sessions = MODAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
++        let index = if !session.is_null() {
++            sessions
++                .iter()
++                .rposition(|s| s.window == session as usize)
++                .or_else(|| sessions.len().checked_sub(1))
++        } else {
++            sessions.len().checked_sub(1)
++        };
++        let removed = index.map(|i| sessions.remove(i));
++        app.modal_depth = sessions.len();
++        app.modal_window = sessions
++            .iter()
++            .rev()
++            .find(|s| !s.stopped)
++            .map_or(std::ptr::null_mut(), |s| s.window as Id);
++        removed
++    };
++    if let Some(removed) = popped
++        && removed.window != 0
++    {
++        objc::arc::release(removed.window as Id);
+     }
+ }
+ 
+@@ -1240,8 +1288,17 @@ unsafe extern "C" fn stop_modal(receiver: Id, sel: Sel) {
+ unsafe extern "C" fn stop_modal_with_code(receiver: Id, _sel: Sel, code: isize) {
+     // SAFETY: an application.
+     let app = unsafe { &mut *(receiver as *mut Application) };
+-    app.modal_depth = app.modal_depth.saturating_sub(1);
++    let mut sessions = MODAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(active) = sessions.iter_mut().rev().find(|s| !s.stopped) {
++        active.stopped = true;
++        active.code = code;
++    }
+     app.modal_code = code;
++    app.modal_window = sessions
++        .iter()
++        .rev()
++        .find(|s| !s.stopped)
++        .map_or(std::ptr::null_mut(), |s| s.window as Id);
+ }
+ 
+ /// `-runModalForWindow:`, the blocking form.
+@@ -1958,6 +2015,50 @@ mod tests {
+         loop_.remove_source(&source, corefoundation::runloop::DEFAULT_MODE);
+         objc::arc::release(object);
+     }
++
++    #[test]
++    fn nested_modal_sessions_restore_outer_window() {
++        crate::bootstrap();
++        MODAL_SESSIONS.lock().unwrap().clear();
++        let app = objc::object::create_instance(
++            objc::class::lookup(c"NSApplication").expect("NSApplication"),
++            0,
++        );
++        let obj_class = objc::class::lookup(c"NSObject").expect("NSObject");
++        let outer = objc::object::create_instance(obj_class, 0);
++        let inner = objc::object::create_instance(obj_class, 0);
++
++        unsafe {
++            // Directly push sessions (avoiding SDL window creation on headless test runners).
++            MODAL_SESSIONS.lock().unwrap().push(ModalSession {
++                window: objc::arc::retain(outer) as usize,
++                stopped: false,
++                code: modal_response::STOP,
++            });
++            MODAL_SESSIONS.lock().unwrap().push(ModalSession {
++                window: objc::arc::retain(inner) as usize,
++                stopped: false,
++                code: modal_response::STOP,
++            });
++            assert_eq!(modal_window(app, objc::sel::get("modalWindow")), inner);
++
++            stop_modal_with_code(app, objc::sel::get("stopModalWithCode:"), 7);
++            // Inner session is stopped, so outer becomes the active modal window.
++            assert_eq!(modal_window(app, objc::sel::get("modalWindow")), outer);
++
++            end_modal_session(app, objc::sel::get("endModalSession:"), inner);
++            // Outer session must still be active (not wiped by double-decrement).
++            assert_eq!(modal_window(app, objc::sel::get("modalWindow")), outer);
++
++            stop_modal(app, objc::sel::get("stopModal"));
++            end_modal_session(app, objc::sel::get("endModalSession:"), outer);
++            assert!(modal_window(app, objc::sel::get("modalWindow")).is_null());
++        }
++
++        objc::arc::release(inner);
++        objc::arc::release(outer);
++        objc::arc::release(app);
++    }
+ }
+ 
+ /// `void NSBeep(void)`: the alert sound. There is no system sound to play.
 diff --git a/crates/appkit/src/backing.rs b/crates/appkit/src/backing.rs
 index 9f459b6a..26746c61 100644
 --- a/crates/appkit/src/backing.rs
@@ -4604,10 +4792,20 @@ index 65650f0c..7d5e96a5 100644
      /// that moves the interval may rebuild the timer; the same one again
      /// leaves it, so the loop is not rebuilt hundreds of times a second.
 diff --git a/crates/appkit/src/event.rs b/crates/appkit/src/event.rs
-index 44ed1219..7dc6ba69 100644
+index 44ed1219..49aaaef8 100644
 --- a/crates/appkit/src/event.rs
 +++ b/crates/appkit/src/event.rs
-@@ -425,6 +425,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
+@@ -422,9 +422,21 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
+         // recompute pixel-sized viewports with this notification.
+         Event::WindowBackingChanged { window } => {
+             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
++            let object = object_for(window);
++            if !object.is_null() {
++                let content = window::content_view_of(object);
++                crate::view::backing_properties_changed(content, object);
++                crate::backing::needs_display(content);
++                crate::view::invalidate_metal_scene(true);
++            }
              post(window, window::DID_CHANGE_BACKING_PROPERTIES);
          }
          Event::WindowMouse { window, entered } => {
@@ -4619,7 +4817,7 @@ index 44ed1219..7dc6ba69 100644
              // A disassociated pointer never leaves: its cursor is frozen where
              // it was, and SDL's integrated position reaching a window edge is
              // not the guest's pointer going anywhere. A guest told it left
-@@ -501,6 +506,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
+@@ -501,6 +513,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                          let main = main_window();
                          resign_main(main);
                          RESIGNED_MAIN.store(main as usize, std::sync::atomic::Ordering::Release);
@@ -4627,7 +4825,7 @@ index 44ed1219..7dc6ba69 100644
                      }
                  }
              }
-@@ -710,6 +716,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
+@@ -710,6 +723,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
              x,
              y,
          } => {
@@ -4639,6 +4837,38 @@ index 44ed1219..7dc6ba69 100644
              // The point the guest sees: a disassociated pointer's click lands
              // where its cursor froze, not where SDL's integrated position is.
              let (cx, cy) = track_pointer(id, x, y);
+@@ -1551,11 +1569,27 @@ fn chain(start: Id, sel: objc::sel::Sel) -> Option<(Id, &'static objc::class::Me
+                 true => fallback = fallback.or(Some((responder, method))),
+             }
+         }
+-        let next = unsafe { crate::view::superview_of(responder) };
+-        responder = match next.is_null() {
+-            true => unsafe { crate::view::window_of(responder) },
+-            false => next,
++        let explicit = unsafe { objc::object::class_of(responder) }
++            .and_then(|c| c.method(objc::sel::get("nextResponder")))
++            .map(|_| unsafe {
++                let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
++                    std::mem::transmute(objc::msg::entry());
++                f(responder, objc::sel::get("nextResponder"))
++            })
++            .unwrap_or(std::ptr::null_mut());
++        let next = if !explicit.is_null() && explicit != responder {
++            explicit
++        } else {
++            let superview = unsafe { crate::view::superview_of(responder) };
++            match superview.is_null() {
++                true => unsafe { crate::view::window_of(responder) },
++                false => superview,
++            }
+         };
++        if next == responder {
++            return fallback;
++        }
++        responder = next;
+     }
+     fallback
+ }
 diff --git a/crates/appkit/src/font.rs b/crates/appkit/src/font.rs
 index c333b2ed..f0fbfabd 100644
 --- a/crates/appkit/src/font.rs
@@ -7469,10 +7699,61 @@ index a1151f4f..07da0ae0 100644
                  let radius = chrome.as_ref().map_or(0.0, |chrome| chrome.radius);
                  seal(gl, width, height, top, radius);
 diff --git a/crates/appkit/src/panel.rs b/crates/appkit/src/panel.rs
-index e1c81b94..3ff64f36 100644
+index e1c81b94..bf7541cd 100644
 --- a/crates/appkit/src/panel.rs
 +++ b/crates/appkit/src/panel.rs
-@@ -115,9 +115,15 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
+@@ -106,6 +106,50 @@ unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
+     unsafe { crate::window::dealloc(receiver, sel) };
+ }
+ 
++/// Pick the initial host directory for the native Linux file chooser.
++///
++/// Guests running under a Darwin prefix default to `/Users/<name>` or
++/// `/Users/<name>/Movies`, which otherwise drops the Linux file picker deep
++/// inside `~/.local/share/rosemary/prefixes/...`. Redirect generic prefix-home
++/// or `None` starting folders to the user's real Linux XDG `Videos` (for save
++/// panels or `Movies`) or `$HOME` directory.
++fn resolve_start_directory(guest: Option<&str>, save: bool) -> Option<Vec<u8>> {
++    #[cfg(not(target_os = "macos"))]
++    let host_fallback = |prefer_videos: bool| -> Option<std::path::PathBuf> {
++        if prefer_videos && let Some(videos) = foundation::paths::host_xdg_dir("XDG_VIDEOS_DIR", "Videos") {
++            return Some(videos);
++        }
++        std::env::var_os("HOME")
++            .filter(|v| !v.is_empty())
++            .map(std::path::PathBuf::from)
++    };
++    #[cfg(target_os = "macos")]
++    let host_fallback = |_prefer_videos: bool| -> Option<std::path::PathBuf> { None };
++
++    let chosen = match guest {
++        Some(g) => {
++            let trimmed = g.trim_end_matches('/');
++            let guest_home = prefix::ns::home().trim_end_matches('/');
++            let host = prefix::ns::host_path(g);
++            let is_prefix_home = trimmed == guest_home;
++            let is_prefix_movies = trimmed == format!("{guest_home}/Movies");
++            let real_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
++            let in_isolated_prefix = real_home.as_deref() != Some(prefix::ns::host_path(guest_home).as_path());
++            if in_isolated_prefix && (is_prefix_home || is_prefix_movies) {
++                host_fallback(save || is_prefix_movies).unwrap_or(host)
++            } else if host.exists() {
++                host
++            } else if in_isolated_prefix && trimmed.starts_with(guest_home) {
++                host_fallback(save).unwrap_or(host)
++            } else {
++                host
++            }
++        }
++        None => host_fallback(save)?,
++    };
++    Some(chosen.into_os_string().into_encoded_bytes())
++}
++
+ /// `-runModal`: the desktop's file chooser, through SDL, with the main loop
+ /// turning in the modal panel mode until it answers.
+ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
+@@ -115,15 +159,17 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
              (false, true) => sdl3::dialog::Kind::Folder { many: panel.many },
              (false, false) => sdl3::dialog::Kind::Open { many: panel.many },
          };
@@ -7488,9 +7769,16 @@ index e1c81b94..3ff64f36 100644
 -            false => vec![("Allowed files".to_string(), panel.types.join(";"))],
 +            false => vec![("Allowed files".to_string(), clean_types.join(";"))],
          };
-         let mut start = panel.directory.as_deref().map(|guest| {
-             prefix::ns::host_path(guest)
-@@ -177,6 +183,11 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
+-        let mut start = panel.directory.as_deref().map(|guest| {
+-            prefix::ns::host_path(guest)
+-                .into_os_string()
+-                .into_encoded_bytes()
+-        });
++        let mut start = resolve_start_directory(panel.directory.as_deref(), panel.save);
+         if let (Some(dir), Some(name)) = (&mut start, &panel.name)
+             && panel.save
+         {
+@@ -177,6 +223,11 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
          })
          .collect();
      let response = if chosen.is_empty() { CANCEL } else { OK };
@@ -7850,26 +8138,60 @@ index 3b83472c..2916d82d 100644
  fn le16(bytes: &[u8], at: usize) -> Option<u16> {
      Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
  }
+diff --git a/crates/appkit/src/responder.rs b/crates/appkit/src/responder.rs
+index fe87e42f..02ca3298 100644
+--- a/crates/appkit/src/responder.rs
++++ b/crates/appkit/src/responder.rs
+@@ -52,7 +52,7 @@ fn links() -> &'static Mutex<Vec<(usize, usize)>> {
+     &LINKS
+ }
+ 
+-unsafe extern "C" fn next_responder(receiver: Id, _sel: Sel) -> Id {
++pub(crate) fn explicit_next_responder(receiver: Id) -> Id {
+     let links = links().lock().unwrap_or_else(|e| e.into_inner());
+     links
+         .iter()
+@@ -60,6 +60,10 @@ unsafe extern "C" fn next_responder(receiver: Id, _sel: Sel) -> Id {
+         .map_or(std::ptr::null_mut(), |(_, next)| *next as Id)
+ }
+ 
++unsafe extern "C" fn next_responder(receiver: Id, _sel: Sel) -> Id {
++    explicit_next_responder(receiver)
++}
++
+ unsafe extern "C" fn set_next_responder(receiver: Id, _sel: Sel, next: Id) {
+     let mut links = links().lock().unwrap_or_else(|e| e.into_inner());
+     links.retain(|(object, _)| *object != receiver as usize);
+@@ -99,7 +103,7 @@ pub(crate) unsafe fn forward(receiver: Id, sel: Sel, event: Id) {
+             next => next,
+         },
+     };
+-    if next.is_null() {
++    if next.is_null() || next == receiver {
+         return;
+     }
+     // SAFETY: the prototype the caller vouches for.
 diff --git a/crates/appkit/src/screen.rs b/crates/appkit/src/screen.rs
-index 978f00ea..1c2f11fd 100644
+index 978f00ea..63c5ef57 100644
 --- a/crates/appkit/src/screen.rs
 +++ b/crates/appkit/src/screen.rs
-@@ -157,8 +157,41 @@ unsafe extern "C" fn refresh_interval(receiver: Id, _sel: Sel) -> f64 {
+@@ -157,8 +157,56 @@ unsafe extern "C" fn refresh_interval(receiver: Id, _sel: Sel) -> f64 {
      1.0 / refresh_rate(receiver)
  }
  
++/// Whether the user explicitly opted out of fractional HiDPI on Wayland
++/// (`ROSEMARY_NO_FRACTIONAL_HIDPI=1`), falling back to 1.0x compositor upscaling.
++pub(crate) fn fractional_hidpi_disabled() -> bool {
++    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *DISABLED.get_or_init(|| {
++        std::env::var_os("ROSEMARY_NO_FRACTIONAL_HIDPI").is_some_and(|v| v != "0" && !v.is_empty())
++    })
++}
++
 +/// Whether the host is Wayland running with a fractional display scale (e.g.
-+/// 1.25x or 1.5x).
-+///
-+/// macOS AppKit only ever exposes integer backing scales (1.0 or 2.0), and
-+/// toolkits like Qt 6's `libqcocoa` assume integer backing factors — on a
-+/// 1.25x Wayland surface with `HIGH_PIXEL_DENSITY`, either Qt rounds up to 2x
-+/// and clips, or (if AppKit reports 1.0) Qt draws into 80%×80% of the physical
-+/// framebuffer leaving the rest uninitialized. Dropping `HIGH_PIXEL_DENSITY`
-+/// on fractional Wayland lets the compositor scale a clean 1.0x surface with
-+/// exact 1:1 agreement across OpenGL, Metal, CoreAnimation, and mouse input.
++/// 1.25x or 1.5x) AND the user explicitly disabled native fractional HiDPI.
 +pub(crate) fn is_fractional_wayland() -> bool {
-+    if !sdl3::video::is_wayland() {
++    if !fractional_hidpi_disabled() || !sdl3::video::is_wayland() {
 +        return false;
 +    }
 +    sdl3::video::displays().into_iter().any(|display| {
@@ -7880,15 +8202,29 @@ index 978f00ea..1c2f11fd 100644
 +    })
 +}
 +
++/// Choose the display backing scale from SDL's content scale and mode pixel
++/// density. On KDE Plasma Wayland with fractional scaling (e.g. 1.25x on a
++/// 2560x1440 monitor), `SDL_GetDisplayContentScale` reports `1.0` while
++/// `SDL_GetCurrentDisplayMode()->pixel_density` reports the true `1.25`.
++pub(crate) fn resolve_display_scale(content: f64, density: f64) -> CGFloat {
++    if density.is_finite() && density > 1.0 && (!content.is_finite() || content <= 1.0) {
++        density
++    } else if content.is_finite() && content > 0.0 {
++        content
++    } else if density.is_finite() && density > 0.0 {
++        density
++    } else {
++        1.0
++    }
++}
++
 +pub(crate) fn effective_display_scale(display: u32) -> CGFloat {
 +    if is_fractional_wayland() {
 +        return 1.0;
 +    }
-+    let scale = sdl3::video::display_content_scale(display) as f64;
-+    if !(scale > 0.0) {
-+        return 1.0;
-+    }
-+    scale
++    let content = sdl3::video::display_content_scale(display) as f64;
++    let density = sdl3::video::display_pixel_density(display) as f64;
++    resolve_display_scale(content, density)
 +}
 +
  unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
@@ -7897,7 +8233,7 @@ index 978f00ea..1c2f11fd 100644
  }
  
  /// `-deviceDescription`: `NSScreenNumber` for a `CGDirectDisplayID`, and
-@@ -174,13 +207,7 @@ unsafe extern "C" fn device_description(receiver: Id, _sel: Sel) -> Id {
+@@ -174,13 +222,7 @@ unsafe extern "C" fn device_description(receiver: Id, _sel: Sel) -> Id {
      let display = display_of(receiver);
      // SAFETY: a screen of this crate's, which is what this method is sent to.
      let frame = unsafe { frame(receiver, objc::sel::get("frame")) };
@@ -7912,8 +8248,28 @@ index 978f00ea..1c2f11fd 100644
      // Every value is autoreleased, so this function owns none of them and the
      // dictionary's retain is the only one that matters. Mixing an owned value
      // in with autoreleased ones is how a leak or a double release gets written.
+@@ -2152,3 +2194,19 @@ pub fn apply_mouse_association() {
+ pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, _key: u16) -> u8 {
+     0
+ }
++
++#[cfg(test)]
++mod fractional_scale_tests {
++    use super::*;
++
++    #[test]
++    fn resolve_display_scale_prefers_fractional_wayland_pixel_density_over_unit_content_scale() {
++        assert!((resolve_display_scale(1.0, 1.25) - 1.25).abs() < 1e-9);
++        assert!((resolve_display_scale(1.0, 1.5) - 1.5).abs() < 1e-9);
++        assert!((resolve_display_scale(1.25, 1.25) - 1.25).abs() < 1e-9);
++        assert!((resolve_display_scale(2.0, 2.0) - 2.0).abs() < 1e-9);
++        assert!((resolve_display_scale(1.25, 1.0) - 1.25).abs() < 1e-9);
++        assert!((resolve_display_scale(1.0, 1.0) - 1.0).abs() < 1e-9);
++        assert!((resolve_display_scale(0.0, 0.0) - 1.0).abs() < 1e-9);
++    }
++}
 diff --git a/crates/appkit/src/view.rs b/crates/appkit/src/view.rs
-index 221c3265..ee071d82 100644
+index 221c3265..85a2bd1b 100644
 --- a/crates/appkit/src/view.rs
 +++ b/crates/appkit/src/view.rs
 @@ -65,6 +65,9 @@ const WANTS_LAYER: usize = 1;
@@ -8064,7 +8420,18 @@ index 221c3265..ee071d82 100644
      if (differs || force)
          && let Some(hook) = METAL_SCENE_CHANGED.get()
      {
-@@ -1714,6 +1773,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
+@@ -1675,6 +1734,10 @@ unsafe extern "C" fn set_layer(receiver: Id, _sel: Sel, layer: Id) {
+     }
+     // A hosted layer is kept where the view is, as a backing one is.
+     crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
++    let window = unsafe { window_of(receiver) };
++    if !window.is_null() && !layer.is_null() {
++        sync_layer_contents_scale(receiver, window);
++    }
+     objc::arc::release(previous);
+     notify_metal_scene(receiver);
+ }
+@@ -1714,6 +1777,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
          crate::layer::set_delegate_of(layer, receiver);
      }
      crate::layer::set_contents_gravity_for_placement(layer, contents_placement(receiver));
@@ -8075,7 +8442,7 @@ index 221c3265..ee071d82 100644
      send_object(receiver, "setLayer:", layer);
      // `-setLayer:` may be overridden to refuse; the flag describes the layer
      // the view ended up with.
-@@ -1740,6 +1803,22 @@ fn contents_placement(view: Id) -> isize {
+@@ -1740,6 +1807,22 @@ fn contents_placement(view: Id) -> isize {
      }
  }
  
@@ -8098,7 +8465,7 @@ index 221c3265..ee071d82 100644
  /// `-makeBackingLayer`: a plain `CALayer`, autoreleased.
  unsafe extern "C" fn make_backing_layer(_receiver: Id, _sel: Sel) -> Id {
      let Some(class) = objc::class::lookup(c"CALayer") else {
-@@ -1759,20 +1838,40 @@ unsafe extern "C" fn wants_layer(receiver: Id, _sel: Sel) -> u8 {
+@@ -1759,20 +1842,40 @@ unsafe extern "C" fn wants_layer(receiver: Id, _sel: Sel) -> u8 {
  /// `-layerContentsPlacement`, whose default of zero is
  /// `NSViewLayerContentsPlacementScaleAxesIndependently`.
  unsafe extern "C" fn layer_contents_placement(receiver: Id, _sel: Sel) -> isize {
@@ -8142,7 +8509,7 @@ index 221c3265..ee071d82 100644
  /// `-[NSView setClipsToBounds:]`.
  ///
  /// Sets whether the view confines its drawing and that of its subviews to its
-@@ -2489,6 +2588,12 @@ unsafe extern "C" fn hit_test_method(receiver: Id, _sel: Sel, point: NSPoint) ->
+@@ -2489,6 +2592,12 @@ unsafe extern "C" fn hit_test_method(receiver: Id, _sel: Sel, point: NSPoint) ->
      unsafe { hit_base(receiver, point, 0) }
  }
  
@@ -8155,17 +8522,21 @@ index 221c3265..ee071d82 100644
  /// Send `-updateTrackingAreas` down a view tree.
  ///
  /// AppKit sends it when a view is added to a window and whenever the geometry
-@@ -2614,6 +2719,9 @@ pub unsafe fn superview_of(view: Id) -> Id {
- /// not set that flag leaves the guest drawing a point-sized viewport into a
- /// pixel-sized surface.
+@@ -2616,12 +2725,7 @@ pub unsafe fn superview_of(view: Id) -> Id {
  fn scale(receiver: Id) -> f64 {
-+    if crate::screen::is_fractional_wayland() {
-+        return 1.0;
-+    }
      // SAFETY: a view of this crate's.
      let window = unsafe { window_of(receiver) };
-     // SAFETY: null or a window this crate made.
-@@ -2650,8 +2758,46 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
+-    // SAFETY: null or a window this crate made.
+-    let sdl = unsafe { crate::window::sdl_window(window) };
+-    match sdl.is_null() {
+-        true => 1.0,
+-        false => sdl3::video::window_pixel_density(sdl) as f64,
+-    }
++    crate::window::backing_scale_of(window)
+ }
+ 
+ /// `-init`, which is `-initWithFrame:` with an empty frame: sent, so a
+@@ -2650,8 +2754,46 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
  
  unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, frame: NSRect) {
      let before = view_of(receiver).frame;
@@ -8214,7 +8585,7 @@ index 221c3265..ee071d82 100644
  }
  
  unsafe extern "C" fn set_frame_size(receiver: Id, _sel: Sel, size: NSSize) {
-@@ -2805,6 +2951,96 @@ unsafe extern "C" fn convert_size_to_backing(receiver: Id, _sel: Sel, size: NSSi
+@@ -2805,6 +2947,102 @@ unsafe extern "C" fn convert_size_to_backing(receiver: Id, _sel: Sel, size: NSSi
      }
  }
  
@@ -8226,11 +8597,16 @@ index 221c3265..ee071d82 100644
 +    }
 +}
 +
++/// `-convertPointToBacking:` applies the view's backing transform: scaled by
++/// the window's backing factor, and negated on the Y axis when the view is
++/// flipped (`-isFlipped == YES`), matching AppKit (e.g. Flutter's
++/// `FlutterViewController` negates the returned Y back to top-down pixels).
 +unsafe extern "C" fn convert_point_to_backing(receiver: Id, _sel: Sel, point: NSPoint) -> NSPoint {
 +    let scale = scale(receiver);
++    let y_scale = if is_flipped(receiver) { -scale } else { scale };
 +    NSPoint {
 +        x: point.x * scale,
-+        y: point.y * scale,
++        y: point.y * y_scale,
 +    }
 +}
 +
@@ -8240,9 +8616,10 @@ index 221c3265..ee071d82 100644
 +    point: NSPoint,
 +) -> NSPoint {
 +    let scale = scale(receiver);
++    let y_scale = if is_flipped(receiver) { -scale } else { scale };
 +    NSPoint {
 +        x: point.x / scale,
-+        y: point.y / scale,
++        y: point.y / y_scale,
 +    }
 +}
 +
@@ -8311,17 +8688,72 @@ index 221c3265..ee071d82 100644
  /// `-mouse:inRect:`, which is `NSMouseInRect` with the view's own flippedness:
  /// the edge a point on it counts as inside is the top one either way up.
  unsafe extern "C" fn mouse_in_rect(receiver: Id, _sel: Sel, point: NSPoint, rect: NSRect) -> u8 {
-@@ -3124,6 +3360,9 @@ pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
+@@ -3119,11 +3357,64 @@ pub(crate) fn will_move_to_window(view: Id, old: Id, new: Id) {
+     }
+ }
+ 
++/// Sync `view`'s layer `contentsScale` to `window`'s backing scale factor,
++/// asking `-[view layer:shouldInheritContentsScale:fromWindow:]` when the view
++/// implements it (as `QNSView` does), just like macOS AppKit.
++fn sync_layer_contents_scale(view: Id, window: Id) {
++    if !is_view(view) || window.is_null() {
++        return;
++    }
++    let layer = view_of(view).layer;
++    if layer.is_null() {
++        return;
++    }
++    let new_scale = crate::window::backing_scale_of(window);
++    if !(new_scale.is_finite() && new_scale > 0.0) {
++        return;
++    }
++    let inherit = {
++        let sel = objc::sel::get("layer:shouldInheritContentsScale:fromWindow:");
++        // SAFETY: `view` is a live NSView; only send when the view responds to it.
++        if unsafe { objc::object::class_of(view) }.is_some_and(|c| c.method(sel).is_some()) {
++            let f: unsafe extern "C" fn(Id, Sel, Id, f64, Id) -> u8 =
++                unsafe { std::mem::transmute(objc::msg::entry()) };
++            unsafe { f(view, sel, layer, new_scale, window) != 0 }
++        } else {
++            true
++        }
++    };
++    if inherit && (crate::layer::contents_scale_of(layer) - new_scale).abs() > 1e-6 {
++        // SAFETY: `-[CALayer setContentsScale:]` is `void (id, SEL, CGFloat)`.
++        unsafe {
++            let f: unsafe extern "C" fn(Id, Sel, f64) = std::mem::transmute(objc::msg::entry());
++            f(layer, objc::sel::get("setContentsScale:"), new_scale);
++        }
++    }
++}
++
++/// Propagate a backing scale change down `view`'s subtree: update each layer's
++/// `contentsScale` and deliver `-viewDidChangeBackingProperties` (as AppKit
++/// does when a window moves across displays or receives its Wayland fractional
++/// scale).
++pub(crate) fn backing_properties_changed(view: Id, window: Id) {
++    if !is_view(view) {
++        return;
++    }
++    sync_layer_contents_scale(view, window);
++    tell_bare(view, "viewDidChangeBackingProperties");
++    for child in subviews_of(view) {
++        backing_properties_changed(child, window);
++    }
++}
++
+ /// ...and the did-move ones, once the move is made.
+ pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
      if old != new {
          crate::layout::note_tree_changed();
          tell_tree_bare(view, "viewDidMoveToWindow");
 +        if !new.is_null() {
-+            tell_tree_bare(view, "viewDidChangeBackingProperties");
++            backing_properties_changed(view, new);
 +        }
      }
      // Reparenting also changes the presentation frame when the window is unchanged.
      // Retire Metal views from the old SDL window after the hierarchy is updated.
-@@ -3573,6 +3812,19 @@ unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
+@@ -3573,6 +3864,19 @@ unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
  
  unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
  
@@ -8341,7 +8773,7 @@ index 221c3265..ee071d82 100644
  unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
  
  unsafe extern "C" fn ignored_integer(_receiver: Id, _sel: Sel, _value: isize) {}
-@@ -3642,6 +3894,15 @@ pub(crate) fn install() {
+@@ -3642,6 +3946,15 @@ pub(crate) fn install() {
          "convertRectFromBacking:" => convert_rect_from_backing,
              c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
          "convertSizeToBacking:" => convert_size_to_backing, c"{CGSize=dd}32@0:8{CGSize=dd}16";
@@ -8357,7 +8789,7 @@ index 221c3265..ee071d82 100644
          "convertPoint:fromView:" => convert_point_from_view, c"{CGPoint=dd}40@0:8{CGPoint=dd}16@32";
          "convertPoint:toView:" => convert_point_to_view, c"{CGPoint=dd}40@0:8{CGPoint=dd}16@32";
          "mouse:inRect:" => mouse_in_rect,
-@@ -3676,6 +3937,7 @@ pub(crate) fn install() {
+@@ -3676,6 +3989,7 @@ pub(crate) fn install() {
          "isDescendantOf:" => is_descendant_of, c"c24@0:8@16";
          "viewWillMoveToWindow:" => hook_with_object, c"v24@0:8@16";
          "viewDidMoveToWindow" => hook, c"v16@0:8";
@@ -8365,7 +8797,7 @@ index 221c3265..ee071d82 100644
          "viewWillMoveToSuperview:" => hook_with_object, c"v24@0:8@16";
          "viewDidMoveToSuperview" => hook, c"v16@0:8";
          "didAddSubview:" => hook_with_object, c"v24@0:8@16";
-@@ -3714,6 +3976,8 @@ pub(crate) fn install() {
+@@ -3714,6 +4028,8 @@ pub(crate) fn install() {
          // no observable result other than which future drag messages arrive.
          "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
          "unregisterDraggedTypes" => ignored, c"v16@0:8";
@@ -8374,7 +8806,7 @@ index 221c3265..ee071d82 100644
          "setAutoresizingMask:" => set_autoresizing_mask, c"v24@0:8Q16";
          "autoresizingMask" => autoresizing_mask, c"Q16@0:8";
          "setAutoresizesSubviews:" => set_autoresizes_subviews, c"v20@0:8c16";
-@@ -3744,9 +4008,8 @@ pub(crate) fn install() {
+@@ -3744,9 +4060,8 @@ pub(crate) fn install() {
          "setLayer:" => set_layer, c"v24@0:8@16";
          "layer" => layer, c"@16@0:8";
          "setWantsLayer:" => set_wants_layer, c"v20@0:8c16";
@@ -8386,7 +8818,7 @@ index 221c3265..ee071d82 100644
          "setLayerContentsPlacement:" => set_layer_contents_placement, c"v24@0:8q16";
          "layerContentsPlacement" => layer_contents_placement, c"q16@0:8";
          "makeBackingLayer" => make_backing_layer, c"@16@0:8";
-@@ -6246,6 +6509,43 @@ mod tests {
+@@ -6246,6 +6561,43 @@ mod tests {
          objc::arc::release(view);
      }
  
@@ -8430,7 +8862,7 @@ index 221c3265..ee071d82 100644
      #[test]
      fn animated_ca_ancestor_position_and_bounds_republish_static_metal_clipping() {
          if !sdl3::isolated::run_here() {
-@@ -7781,4 +8081,102 @@ mod native_partial_draw_regression {
+@@ -7781,4 +8133,138 @@ mod native_partial_draw_regression {
          crate::backing::forget(child);
          objc::arc::release(window);
      }
@@ -8477,6 +8909,42 @@ index 221c3265..ee071d82 100644
 +            assert_eq!(count_fn(list2, objc::sel::get("count")), 0);
 +        }
 +        objc::arc::release(rec);
++        objc::arc::release(v);
++    }
++
++    #[test]
++    fn flipped_view_convert_point_to_backing_negates_y() {
++        unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
++            1
++        }
++        crate::bootstrap();
++        let sup = objc::class::lookup(c"NSView").unwrap();
++        let name = c"RosemaryFlippedBackingPointView";
++        let cls = objc::class::lookup(name).unwrap_or_else(|| {
++            let pair = objc::class::allocate_pair(Some(sup), name, 0).unwrap();
++            pair.add_method(
++                objc::sel::get("isFlipped"),
++                yes as objc::class::Imp,
++                c"c16@0:8",
++            );
++            objc::class::register_pair(pair);
++            pair
++        });
++
++        let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++        let pt_fn: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint =
++            unsafe { std::mem::transmute(objc::msg::entry()) };
++
++        let v = objc::object::create_instance(cls, 0);
++        let v = unsafe { init(v, objc::sel::get("initWithFrame:"), rect(0.0, 0.0, 480.0, 600.0)) };
++        let p = NSPoint { x: 64.0, y: 570.0 };
++        let bp = unsafe { pt_fn(v, objc::sel::get("convertPointToBacking:"), p) };
++        let s = scale(v);
++        assert!((bp.x - p.x * s).abs() < 1e-6);
++        assert!((bp.y - (-p.y * s)).abs() < 1e-6);
++        let back = unsafe { pt_fn(v, objc::sel::get("convertPointFromBacking:"), bp) };
++        assert!((back.x - p.x).abs() < 1e-6 && (back.y - p.y).abs() < 1e-6);
 +        objc::arc::release(v);
 +    }
 +
@@ -8534,10 +9002,65 @@ index 221c3265..ee071d82 100644
 +    }
  }
 diff --git a/crates/appkit/src/view_controller.rs b/crates/appkit/src/view_controller.rs
-index 7ffb2889..0ea34df8 100644
+index 7ffb2889..01a06d45 100644
 --- a/crates/appkit/src/view_controller.rs
 +++ b/crates/appkit/src/view_controller.rs
-@@ -153,6 +153,128 @@ pub(crate) fn set_accessory_window(accessory: Id, window: Id) {
+@@ -57,9 +57,53 @@ unsafe extern "C" fn view(receiver: Id, _sel: Sel) -> Id {
+ }
+ 
+ /// `-setView:`. The controller becomes the view's next responder, as AppKit
+-/// has made it since 10.10, so actions sent to the view reach it.
++/// has made it since 10.10, so events and actions sent to the view reach it
++/// (e.g. `FlutterView` forwarding `-mouseDown:` to `FlutterViewController`).
+ unsafe extern "C" fn set_view(receiver: Id, sel: Sel, value: Id) {
++    let old = props::object(receiver, "view");
++    if !old.is_null() && old != value && crate::view::is_view(old) {
++        let current_next = unsafe {
++            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
++            f(old, objc::sel::get("nextResponder"))
++        };
++        if current_next == receiver {
++            unsafe {
++                let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
++                f(old, objc::sel::get("setNextResponder:"), std::ptr::null_mut());
++            }
++        }
++    }
+     unsafe { props::set_retained(receiver, sel, value) };
++    if !value.is_null() && value != receiver && crate::view::is_view(value) {
++        unsafe {
++            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
++            f(value, objc::sel::get("setNextResponder:"), receiver);
++        }
++    }
++}
++
++/// `-nextResponder` on `NSViewController`: an explicit link first, otherwise
++/// the managed view's superview (or its window when it is the root view).
++unsafe extern "C" fn controller_next_responder(receiver: Id, _sel: Sel) -> Id {
++    let explicit = crate::responder::explicit_next_responder(receiver);
++    if !explicit.is_null() && explicit != receiver {
++        return explicit;
++    }
++    let managed = props::object(receiver, "view");
++    if managed.is_null() || !crate::view::is_view(managed) {
++        return std::ptr::null_mut();
++    }
++    let superview = unsafe { crate::view::superview_of(managed) };
++    let next = if !superview.is_null() {
++        superview
++    } else {
++        unsafe { crate::view::window_of(managed) }
++    };
++    if next == receiver || next == managed {
++        std::ptr::null_mut()
++    } else {
++        next
++    }
+ }
+ 
+ unsafe extern "C" fn is_view_loaded(receiver: Id, _sel: Sel) -> u8 {
+@@ -153,6 +197,128 @@ pub(crate) fn set_accessory_window(accessory: Id, window: Id) {
      );
  }
  
@@ -8666,7 +9189,15 @@ index 7ffb2889..0ea34df8 100644
  pub(crate) fn install() {
      let class = objc::class::lookup(c"NSViewController").expect("declared before its methods");
      methods!(class, {
-@@ -171,7 +293,42 @@ pub(crate) fn install() {
+@@ -161,6 +327,7 @@ pub(crate) fn install() {
+         "initWithCoder:" => init_with_coder, c"@24@0:8@16";
+         "view" => view, c"@16@0:8";
+         "setView:" => set_view, c"v24@0:8@16";
++        "nextResponder" => controller_next_responder, c"@16@0:8";
+         "isViewLoaded" => is_view_loaded, c"c16@0:8";
+         "loadView" => load_view, c"v16@0:8";
+         "viewDidLoad" => nothing, c"v16@0:8";
+@@ -171,7 +338,42 @@ pub(crate) fn install() {
          "viewWillLayout" => nothing, c"v16@0:8";
          "viewDidLayout" => nothing, c"v16@0:8";
          "updateViewConstraints" => nothing, c"v16@0:8";
@@ -8709,8 +9240,65 @@ index 7ffb2889..0ea34df8 100644
      properties!(class, {
          copied "nibName", "setNibName:";
          retained "nibBundle", "setNibBundle:";
+@@ -196,3 +398,56 @@ pub(crate) fn install() {
+         "isHidden" => props::get_bool, c"c16@0:8";
+     });
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    #[test]
++    fn set_view_inserts_view_controller_into_responder_chain() {
++        crate::bootstrap();
++        static HITS: AtomicUsize = AtomicUsize::new(0);
++        unsafe extern "C" fn handle_mouse_down(_receiver: Id, _sel: Sel, _event: Id) {
++            HITS.fetch_add(1, Ordering::SeqCst);
++        }
++
++        let vc_base = objc::class::lookup(c"NSViewController").expect("NSViewController");
++        let sub = objc::class::allocate_pair(Some(vc_base), c"TestFlutterVC", 0).expect("sub");
++        methods!(sub, {
++            "mouseDown:" => handle_mouse_down, c"v24@0:8@16";
++        });
++        objc::class::register_pair(sub);
++
++        let view_cls = objc::class::lookup(c"NSView").expect("NSView");
++        let superview = objc::object::create_instance(view_cls, 0);
++        let child = objc::object::create_instance(view_cls, 0);
++        let controller = objc::object::create_instance(sub, 0);
++
++        unsafe {
++            let add_subview: unsafe extern "C" fn(Id, Sel, Id) =
++                std::mem::transmute(objc::msg::entry());
++            add_subview(superview, objc::sel::get("addSubview:"), child);
++
++            let set_v: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
++            set_v(controller, objc::sel::get("setView:"), child);
++
++            let get_next: unsafe extern "C" fn(Id, Sel) -> Id =
++                std::mem::transmute(objc::msg::entry());
++            assert_eq!(get_next(child, objc::sel::get("nextResponder")), controller);
++            assert_eq!(
++                get_next(controller, objc::sel::get("nextResponder")),
++                superview
++            );
++
++            let send_event: unsafe extern "C" fn(Id, Sel, Id) =
++                std::mem::transmute(objc::msg::entry());
++            send_event(child, objc::sel::get("mouseDown:"), std::ptr::null_mut());
++        }
++        assert_eq!(HITS.load(Ordering::SeqCst), 1);
++
++        objc::arc::release(controller);
++        objc::arc::release(child);
++        objc::arc::release(superview);
++    }
++}
 diff --git a/crates/appkit/src/window.rs b/crates/appkit/src/window.rs
-index 484056dd..6124091d 100644
+index 484056dd..3f7d0785 100644
 --- a/crates/appkit/src/window.rs
 +++ b/crates/appkit/src/window.rs
 @@ -89,6 +89,9 @@ pub struct Window {
@@ -9047,7 +9635,37 @@ index 484056dd..6124091d 100644
      let window = window_of(receiver);
      let sdl = window.sdl;
      apply_style(receiver);
-@@ -2499,6 +2667,12 @@ fn order_front(receiver: Id, make_key: bool) {
+@@ -2484,21 +2652,31 @@ fn order_front(receiver: Id, make_key: bool) {
+         sdl3::video::set_window_size(sdl, width.max(1), height.max(1));
+         sdl3::video::set_window_position(sdl, local_x, local_y);
+     }
+-    match make_key {
+-        true => sdl3::video::show_window(sdl),
+-        false => sdl3::video::show_window_keeping_focus(sdl),
+-    };
+-    if want == Presentation::Toplevel {
+-        // A popup cannot be raised - it is already above its parent, and SDL
+-        // refuses - and asking would only log a failure.
+-        if make_key {
+-            sdl3::video::raise_window(sdl);
+-        } else {
+-            sdl3::video::raise_window_keeping_focus(sdl);
++    let skip_redundant_raise =
++        was_shown && !make_key && !remade && want == Presentation::Toplevel && sdl3::video::is_wayland();
++    if !skip_redundant_raise {
++        match make_key {
++            true => sdl3::video::show_window(sdl),
++            false => sdl3::video::show_window_keeping_focus(sdl),
++        };
++        if want == Presentation::Toplevel {
++            // A popup cannot be raised - it is already above its parent, and SDL
++            // refuses - and asking would only log a failure.
++            if make_key {
++                sdl3::video::raise_window(sdl);
++            } else {
++                sdl3::video::raise_window_keeping_focus(sdl);
++            }
+         }
      }
      window_of(receiver).shown = 1;
      window_of(receiver).ordered = ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -9060,17 +9678,82 @@ index 484056dd..6124091d 100644
      trace!(
          "{receiver:p} shown at sdl {:?} size {:?}",
          sdl3::video::window_position(sdl),
-@@ -2904,6 +3078,9 @@ unsafe extern "C" fn user_space_scale_factor(receiver: Id, sel: Sel) -> f64 {
+@@ -2532,6 +2710,26 @@ unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
+     }
  }
  
- unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
-+    if crate::screen::is_fractional_wayland() {
++/// `-orderWindow:relativeTo:`: `NSWindowOut` (0) hides the window;
++/// `NSWindowAbove` (1) and `NSWindowBelow` (-1) order it without making it
++/// key. Already-shown windows are not re-raised so a floating overlay ordered
++/// above its parent on focus change cannot bounce Wayland focus back in a loop.
++unsafe extern "C" fn order_window_relative_to(
++    receiver: Id,
++    _sel: Sel,
++    place: i64,
++    _other_window_number: i64,
++) {
++    match place {
++        0 => unsafe { order_out(receiver, objc::sel::get("orderOut:"), std::ptr::null_mut()) },
++        _ => {
++            if window_of(receiver).shown == 0 {
++                order_front(receiver, false);
++            }
++        }
++    }
++}
++
+ unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
+     trace!("{receiver:p} ordered out");
+     let sdl = window_of(receiver).sdl;
+@@ -2903,14 +3101,42 @@ unsafe extern "C" fn user_space_scale_factor(receiver: Id, sel: Sel) -> f64 {
+     unsafe { backing_scale_factor(receiver, sel) }
+ }
+ 
+-unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
+-    let sdl = window_of(receiver).sdl;
+-    match sdl.is_null() {
+-        true => 1.0,
+-        false => sdl3::video::window_pixel_density(sdl) as f64,
++pub(crate) fn backing_scale_of(window: Id) -> CGFloat {
++    if window.is_null() || crate::screen::is_fractional_wayland() {
 +        return 1.0;
 +    }
-     let sdl = window_of(receiver).sdl;
-     match sdl.is_null() {
-         true => 1.0,
-@@ -2935,6 +3112,46 @@ unsafe extern "C" fn convert_rect_from_backing(receiver: Id, sel: Sel, rect: NSR
++    let sdl = window_of(window).sdl;
++    if sdl.is_null() {
++        return 1.0;
++    }
++    let density = sdl3::video::window_pixel_density(sdl) as f64;
++    if density.is_finite() && density > 1.0 {
++        return density;
++    }
++    // Before a Wayland window is first mapped, `wp_fractional_scale_v1` has not
++    // yet delivered `preferred_scale`, so SDL reports `1.0` even on a 1.25x/1.5x
++    // display. Fall back to the window's display scale so Qt and AppKit views
++    // initialize at the true backing scale from the first frame.
++    if sdl3::video::is_wayland()
++        && let Some(display) =
++            sdl3::video::display_for_window(sdl).or_else(|| sdl3::video::displays().first().copied())
++    {
++        let display_scale = crate::screen::effective_display_scale(display);
++        if display_scale > 1.0 {
++            return display_scale;
++        }
++    }
++    if density.is_finite() && density > 0.0 {
++        density
++    } else {
++        1.0
+     }
+ }
+ 
++unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
++    backing_scale_of(receiver)
++}
++
+ fn scale_rect(rect: NSRect, scale: CGFloat) -> NSRect {
+     NSRect {
+         origin: NSPoint {
+@@ -2935,6 +3161,46 @@ unsafe extern "C" fn convert_rect_from_backing(receiver: Id, sel: Sel, rect: NSR
      scale_rect(rect, 1.0 / unsafe { backing_scale_factor(receiver, sel) })
  }
  
@@ -9117,7 +9800,7 @@ index 484056dd..6124091d 100644
  /// `-animator`: the window itself, as a view's is, so what a program animates
  /// is set at once, which is where the animation would have ended.
  unsafe extern "C" fn animator(receiver: Id, _sel: Sel) -> Id {
-@@ -2950,12 +3167,20 @@ unsafe extern "C" fn set_background_color(receiver: Id, _sel: Sel, color: Id) {
+@@ -2950,12 +3216,20 @@ unsafe extern "C" fn set_background_color(receiver: Id, _sel: Sel, color: Id) {
  
  /// The window's `backgroundColor` as straight RGBA: `windowBackgroundColor`
  /// in the current appearance when the program never set one.
@@ -9140,7 +9823,7 @@ index 484056dd..6124091d 100644
          false => unsafe { crate::color::components(color) },
      }
  }
-@@ -3035,8 +3260,12 @@ unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
+@@ -3035,8 +3309,12 @@ unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
      if window.style_mask != mask {
          trace!("{receiver:p} style {:#x} -> {mask:#x}", window.style_mask);
      }
@@ -9153,7 +9836,39 @@ index 484056dd..6124091d 100644
  }
  
  /// The content size the guest last asked this window for, in the units
-@@ -3756,8 +3985,92 @@ unsafe extern "C" fn parent_window(receiver: Id, _sel: Sel) -> Id {
+@@ -3064,6 +3342,10 @@ fn apply_style(receiver: Id) {
+     let titled = window.style_mask & style::TITLED != 0;
+     sdl3::video::set_window_bordered(sdl, titled && !draws_own_titlebar());
+     sdl3::video::set_window_always_on_top(sdl, window.level >= window_level::FLOATING);
++    if !titled && window.level >= window_level::FLOATING && !takes_key(receiver, presentation(window))
++    {
++        sdl3::video::set_window_focusable(sdl, false);
++    }
+     refit_inset(receiver);
+     // The resizable bit is the one that is not simply followed once the
+     // window is on the screen. Qt clears it on a window for as long as a popup
+@@ -3072,12 +3354,14 @@ fn apply_style(receiver: Id) {
+     // that greys out the zoom button while a menu is down and costs nothing.
+     // Here it makes SDL pin the toplevel's minimum and maximum size to its
+     // current one, so the compositor re-decorates the window - its maximize
+-    // button disappears - and may resize it, every time a menu opens. So the
+-    // bit reaches the window system while the window is off the screen, which
+-    // is where a program that means it sets it, and a visible window keeps the
+-    // decorations it has. `-styleMask` still answers with whatever was set.
+-    if window.shown == 0 {
+-        sdl3::video::set_window_resizable(sdl, window.style_mask & style::RESIZABLE != 0);
++    // button disappears - and may resize it, every time a menu opens. So
++    // clearing the bit while visible is ignored, while enabling it always
++    // reaches the window system so a window that becomes resizable after being
++    // ordered front regains its maximize button. `-styleMask` still answers
++    // with whatever was set.
++    let resizable = window.style_mask & style::RESIZABLE != 0;
++    if window.shown == 0 || resizable {
++        sdl3::video::set_window_resizable(sdl, resizable);
+     }
+ }
+ 
+@@ -3756,8 +4040,92 @@ unsafe extern "C" fn parent_window(receiver: Id, _sel: Sel) -> Id {
  
  unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
  
@@ -9246,7 +9961,15 @@ index 484056dd..6124091d 100644
  unsafe extern "C" fn set_titlebar_transparent(receiver: Id, _sel: Sel, flag: u8) {
      window_of(receiver).titlebar_transparent = usize::from(flag != 0);
  }
-@@ -4051,6 +4364,12 @@ pub(crate) fn install() {
+@@ -4029,6 +4397,7 @@ pub(crate) fn install() {
+         "orderFront:" => order_front_selector, c"v24@0:8@16";
+         "orderFrontRegardless" => order_front_regardless, c"v16@0:8";
+         "orderOut:" => order_out, c"v24@0:8@16";
++        "orderWindow:relativeTo:" => order_window_relative_to, c"v32@0:8q16q24";
+         "close" => close, c"v16@0:8";
+         "dealloc" => dealloc, c"v16@0:8";
+         "performClose:" => perform_close, c"v24@0:8@16";
+@@ -4051,6 +4420,12 @@ pub(crate) fn install() {
              c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
          "convertRectFromBacking:" => convert_rect_from_backing,
              c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
@@ -9259,7 +9982,7 @@ index 484056dd..6124091d 100644
          "backgroundColor" => background_color, c"@16@0:8";
          "setBackgroundColor:" => set_background_color, c"v24@0:8@16";
          "acceptsMouseMovedEvents" => accepts_mouse_moved, c"c16@0:8";
-@@ -4060,8 +4379,8 @@ pub(crate) fn install() {
+@@ -4060,8 +4435,8 @@ pub(crate) fn install() {
          "styleMask" => style_mask, c"Q16@0:8";
          "setStyleMask:" => set_style_mask, c"v24@0:8Q16";
          "setReleasedWhenClosed:" => ignored_flag, c"v20@0:8c16";
@@ -9270,7 +9993,7 @@ index 484056dd..6124091d 100644
          "setHidesOnDeactivate:" => set_hides_on_deactivate, c"v20@0:8c16";
          "hidesOnDeactivate" => hides_on_deactivate, c"c16@0:8";
          "setExcludedFromWindowsMenu:" => set_excluded_from_windows_menu, c"v20@0:8c16";
-@@ -4100,6 +4419,8 @@ pub(crate) fn install() {
+@@ -4100,6 +4475,8 @@ pub(crate) fn install() {
          // keeps SDL's window setup from failing on it.
          "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
          "unregisterDraggedTypes" => ignored, c"v16@0:8";
@@ -9279,7 +10002,7 @@ index 484056dd..6124091d 100644
          // The window is always presented in the host's colour space; SDL 1.2 sets sRGB.
          "setColorSpace:" => ignored_object, c"v24@0:8@16";
          // No shadow is drawn, so there is none to recompute.
-@@ -4114,7 +4435,7 @@ pub(crate) fn install() {
+@@ -4114,7 +4491,7 @@ pub(crate) fn install() {
          "setRepresentedFilename:" => set_represented_filename, c"v24@0:8@16";
          "representedURL" => represented_url, c"@16@0:8";
          "setRepresentedURL:" => set_represented_url, c"v24@0:8@16";
@@ -9288,7 +10011,7 @@ index 484056dd..6124091d 100644
          "toolbar" => nil, c"@16@0:8";
          "depthLimit" => zero_depth, c"i16@0:8";
          "setDepthLimit:" => ignored_depth, c"v20@0:8i16";
-@@ -4128,12 +4449,24 @@ pub(crate) fn install() {
+@@ -4128,12 +4505,24 @@ pub(crate) fn install() {
          "setMovable:" => set_movable, c"v20@0:8c16";
          "isMovable" => is_movable, c"c16@0:8";
          "performWindowDragWithEvent:" => perform_window_drag_with_event, c"v24@0:8@16";
@@ -9314,7 +10037,7 @@ index 484056dd..6124091d 100644
          "nextResponder" => next_responder, c"@16@0:8";
          "setNextResponder:" => set_next_responder, c"v24@0:8@16";
          "setInitialFirstResponder:" => set_initial_first_responder, c"v24@0:8@16";
-@@ -4594,6 +4927,165 @@ mod tests {
+@@ -4594,6 +4983,165 @@ mod tests {
  
      /// A view that outlives its window must not answer `-window` with it:
      /// Studio's dock panels are freed while Qt still holds their views.
@@ -9480,7 +10203,7 @@ index 484056dd..6124091d 100644
      #[test]
      fn a_freed_window_leaves_its_content_view_windowless() {
          crate::bootstrap();
-@@ -5515,4 +6007,46 @@ mod tests {
+@@ -5515,4 +6063,46 @@ mod tests {
          assert!(window_of(window).first_responder.is_null());
          objc::arc::destroy_weak(&mut window_of(window).first_responder);
      }
@@ -10842,7 +11565,7 @@ index 1bf06d86..38fccbf0 100644
  }
  
 diff --git a/crates/rosemary/src/abi/table.rs b/crates/rosemary/src/abi/table.rs
-index 8f85a506..afe3790c 100644
+index 8f85a506..75991379 100644
 --- a/crates/rosemary/src/abi/table.rs
 +++ b/crates/rosemary/src/abi/table.rs
 @@ -437,6 +437,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
@@ -10853,7 +11576,23 @@ index 8f85a506..afe3790c 100644
      sig!("CFBundleLoadExecutable", U8, P),
      sig!("CFBundleGetFunctionPointerForName", P, P, P),
      sig!("CFBundleGetDataPointerForName", P, P, P),
-@@ -805,6 +806,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+@@ -695,6 +696,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+     // `void CFStringGetCharacters(CFStringRef, CFRange, UniChar *)` - the range
+     // flattened into two words, as `CFStringGetBytes` above has it.
+     sig!("CFStringGetCharacters", V, P, I64, I64, P),
++    sig!("CFTimeZoneGetTypeID", U64),
+     sig!("CFTimeZoneCopyDefault", P),
+     sig!("CFTimeZoneCopySystem", P),
+     sig!("CFTimeZoneCreateWithName", P, P, P, U8),
+@@ -715,6 +717,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+     // CFStringRef, CFRange, CFStringCompareFlags)`, whose flags are a `UInt32`.
+     sig!("CFStringFindAndReplace", I64, P, P, P, I64, I64, U32),
+     sig!("CFStringCreateWithBytesNoCopy", P, P, P, I64, U32, BOOL, P),
++    sig!("CFStringCreateFromExternalRepresentation", P, P, P, U32),
+     sig!("CFStringGetFileSystemRepresentation", BOOL, P, P, I64),
+     sig!("CFStringGetMaximumSizeOfFileSystemRepresentation", I64, P),
+     sig!("CFStringGetMaximumSizeForEncoding", I64, I64, U32),
+@@ -805,6 +808,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
      sig!("CGContextRelease", V, P),
      sig!("CGContextTranslateCTM", V, P, F64, F64),
      sig!("CGContextScaleCTM", V, P, F64, F64),
@@ -10861,7 +11600,7 @@ index 8f85a506..afe3790c 100644
      sig!("CGContextSetTextDrawingMode", V, P, I32),
      sig!("CGContextSetGrayFillColor", V, P, F64, F64),
      sig!("CGContextSetShouldSmoothFonts", V, P, BOOL),
-@@ -1035,6 +1037,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+@@ -1035,6 +1039,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
      sig!("nw_interface_get_index", U32, P),
      sig!("nw_retain", P, P),
      sig!("nw_release", V, P),
@@ -10876,7 +11615,7 @@ index 8f85a506..afe3790c 100644
      sig!("CVDisplayLinkCreateWithActiveCGDisplays", I32, P),
      sig!("CVDisplayLinkCreateWithCGDisplay", I32, U32, P),
      sig!("CVDisplayLinkGetActualOutputVideoRefreshPeriod", F64, P),
-@@ -1105,6 +1115,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+@@ -1105,6 +1117,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
      sig!("CVOpenGLTextureCacheRelease", V, P),
      sig!("CVOpenGLTextureGetName", U32, P),
      sig!("CVOpenGLTextureGetTarget", U32, P),
@@ -10884,7 +11623,7 @@ index 8f85a506..afe3790c 100644
      sig!("CVPixelBufferGetBaseAddress", P, P),
      sig!("CVPixelBufferGetBytesPerRow", U64, P),
      sig!("CVPixelBufferGetHeight", U64, P),
-@@ -1550,6 +1561,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+@@ -1550,6 +1563,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
      // `NSLog` takes an `NSString` format, not a C one, so even the rendering
      // path the `printf` family uses needs a conversion first.
      vsig!("NSLog", V, P),
@@ -10892,7 +11631,7 @@ index 8f85a506..afe3790c 100644
      // Shimmed, and listed for the reason `NSLog` is. The format is the *second*
      // argument, so the entry names five pointers before the tail.
      vsig!("NSRunAlertPanel", I64, P, P, P, P, P),
-@@ -1613,8 +1625,38 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+@@ -1613,8 +1627,38 @@ pub static SIGNATURES: &[FunctionAbi] = &[
      sig!("SecItemDelete", I32, P),
      sig!("SecItemUpdate", I32, P, P),
      sig!("SecCertificateCreateWithData", P, P, P),
@@ -10931,7 +11670,15 @@ index 8f85a506..afe3790c 100644
      sig!("SecTrustSetOptions", I32, P, U32),
      sig!("SecTrustEvaluate", I32, P, P),
      sig!("SecRandomCopyBytes", I32, P, U64, P),
-@@ -3265,6 +3307,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+@@ -1749,6 +1793,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+     // Clang's stack-clash probe. It has no arguments and no result; it only
+     // touches the guest stack before the function's body continues.
+     sig!("___chkstk_darwin", V),
++    sig!("____chkstk_darwin", V),
+     //
+     // The `_l` family and the wide-character calls libc++ reaches on the same
+     // paths, scattered through this table by name.
+@@ -3265,6 +3310,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
      sig!("posix_spawnattr_setpgroup", I32, P, I32),
      sig!("posix_spawnattr_setbinpref_np", I32, P, U64, P, P),
      sig!("posix_spawnattr_setarchpref_np", I32, P, U64, P, P, P),
@@ -10939,7 +11686,7 @@ index 8f85a506..afe3790c 100644
      // `short flags`, which SysV passes in the low half of a register and
      // AAPCS64 reads back out of one: narrower than the slot on both sides.
      sig!("posix_spawnattr_setflags", I32, P, U32),
-@@ -4018,6 +4061,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+@@ -4018,6 +4064,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
          U64,
          P
      ),
@@ -10947,7 +11694,7 @@ index 8f85a506..afe3790c 100644
      sig!("CVMetalTextureGetTexture", P, P),
      sig!("CVPixelBufferCreate", I32, P, U64, U64, U32, P, P),
      sig!("CVPixelBufferGetBaseAddressOfPlane", P, P, U64),
-@@ -4047,6 +4091,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+@@ -4047,6 +4094,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
      sig!("VTCompressionSessionInvalidate", V, P),
      sig!("VTCompressionSessionPrepareToEncodeFrames", I32, P),
      sig!("VTCopyVideoEncoderList", I32, P, P),
@@ -10955,7 +11702,7 @@ index 8f85a506..afe3790c 100644
      sig!(
          "VTDecompressionSessionCanAcceptFormatDescription",
          BOOL,
-@@ -4456,6 +4501,9 @@ pub static REFUSED: &[(&str, &str)] = &[
+@@ -4456,6 +4504,9 @@ pub static REFUSED: &[(&str, &str)] = &[
      // native backend calls both directly, with no marshaller in the way.
      ("CFAbsoluteTimeGetGregorianDate", AGGREGATE),
      ("CFGregorianDateGetAbsoluteTime", AGGREGATE),
@@ -10980,10 +11727,23 @@ index 8d6b8e84..95a0de52 100644
          return;
      }
 diff --git a/crates/sdl3/src/lib.rs b/crates/sdl3/src/lib.rs
-index e9f30a3b..2d6f023a 100644
+index e9f30a3b..d9cdbd68 100644
 --- a/crates/sdl3/src/lib.rs
 +++ b/crates/sdl3/src/lib.rs
-@@ -3824,6 +3824,26 @@ pub mod video {
+@@ -2538,6 +2538,12 @@ pub mod video {
+                 // Also kmsdrm is here because it's awesome
+                 set_hint(c"SDL_VIDEO_DRIVER", c"wayland,x11,kmsdrm");
+             }
++            // Match macOS AppKit click-through: clicking an unfocused window
++            // (for example, returning to the editor while a floating utility
++            // panel is open) must deliver the click rather than eating it.
++            if get_hint(c"SDL_MOUSE_FOCUS_CLICKTHROUGH").is_none() {
++                set_hint(c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1");
++            }
+             // Two warps to the centre with the cursor hidden - a game's mouse
+             // look - would put a window into relative mode behind the
+             // runtime's back. Relative mode is the guest's to ask for, and a
+@@ -3824,6 +3830,26 @@ pub mod video {
          }
      }
  
@@ -11010,7 +11770,7 @@ index e9f30a3b..2d6f023a 100644
      /// The small integer SDL puts in an event to name a window.
      pub fn window_id(window: Window) -> u32 {
          let Some(f) = api().and_then(|a| a.SDL_GetWindowID) else {
-@@ -4261,6 +4281,10 @@ pub mod video {
+@@ -4261,6 +4287,10 @@ pub mod video {
          use super::*;
  
          const NONE: i32 = 0x3038;
@@ -11021,7 +11781,7 @@ index e9f30a3b..2d6f023a 100644
          const OPENGL_API: u32 = 0x30A2;
          const CONTEXT_MAJOR_VERSION: i32 = 0x3098;
          const CONTEXT_MINOR_VERSION: i32 = 0x30FB;
-@@ -4277,6 +4301,24 @@ pub mod video {
+@@ -4277,6 +4307,24 @@ pub mod video {
                  *const i32,
              ) -> *mut c_void,
              destroy_context: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
@@ -11046,7 +11806,7 @@ index e9f30a3b..2d6f023a 100644
              bind_api: unsafe extern "C" fn(u32) -> u32,
              get_error: unsafe extern "C" fn() -> i32,
          }
-@@ -4337,6 +4379,10 @@ pub mod video {
+@@ -4337,6 +4385,10 @@ pub mod video {
                      get_current_context => c"eglGetCurrentContext",
                      create_context => c"eglCreateContext",
                      destroy_context => c"eglDestroyContext",
@@ -11057,7 +11817,7 @@ index e9f30a3b..2d6f023a 100644
                      bind_api => c"eglBindAPI",
                      get_error => c"eglGetError",
                  })
-@@ -4427,6 +4473,142 @@ pub mod video {
+@@ -4427,6 +4479,142 @@ pub mod video {
              // SAFETY: SDL's display and a context this module created.
              unsafe { (egl.destroy_context)(display, context) };
          }
@@ -11200,7 +11960,7 @@ index e9f30a3b..2d6f023a 100644
      }
  
      /// A GL entry point by name, which is how the `gl*` imports are satisfied.
-@@ -4525,6 +4707,26 @@ pub mod video {
+@@ -4525,6 +4713,26 @@ pub mod video {
          }
      }
  
@@ -11227,7 +11987,7 @@ index e9f30a3b..2d6f023a 100644
      fn refresh_rate_override() -> Option<f32> {
          static RATE: LazyLock<Option<f32>> = LazyLock::new(|| {
              let value = std::env::var("ROSEMARY_SCREEN_REFRESH_RATE").ok()?;
-@@ -5460,6 +5662,17 @@ pub mod video {
+@@ -5460,6 +5668,17 @@ pub mod video {
      ///
      /// False on the virtual desktop too: a window there is placed, stacked
      /// and given the pointer by the desktop, whatever shows the desktop.

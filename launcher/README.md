@@ -81,7 +81,7 @@ process exits while CapCut keeps running, a later launch can reattach through
 On the AppImage, keep the file at a stable path. If you move it, use **Launch**
 again to refresh the link handler. `xdg-mime query default x-scheme-handler/capcut`
 shows the desktop entry in use. Start with
-`APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.1.0-x86_64.AppImage` if FUSE is unavailable.
+`APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.2.0-x86_64.AppImage` if FUSE is unavailable.
 
 ## Build
 

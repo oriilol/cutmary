@@ -500,9 +500,10 @@ impl Controller {
         self.log.info(format!("$ {}", spec.display()));
 
         let (tx, rx) = async_channel::bounded(1);
+        let log_path = self.log.path();
         match Session::start(&spec, &self.log, move |status| {
             let ended = match status {
-                Ok(status) => SessionEnded { summary: status.to_string(), success: status.success() },
+                Ok(status) => SessionEnded::from_exit_status(status, &log_path),
                 Err(e) => SessionEnded { summary: e.to_string(), success: false },
             };
             let _ = tx.send_blocking(ended);
@@ -721,6 +722,27 @@ impl Controller {
     }
 }
 
+/// CapCut's own macOS shutdown handler logs this line right after Qt tears down
+/// and then sends itself `SIGKILL` to bypass slow C++ static destructors.
+const CAPCUT_CLEAN_QUIT_MARKER: &str = "qInstallMessageHandler end set null";
+
+fn log_tail_has_clean_capcut_quit(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(4096);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&buf).contains(CAPCUT_CLEAN_QUIT_MARKER)
+}
+
 /// How a CapCut session ended.
 struct SessionEnded {
     summary: String,
@@ -728,6 +750,17 @@ struct SessionEnded {
 }
 
 impl SessionEnded {
+    fn from_exit_status(status: std::process::ExitStatus, log_path: &std::path::Path) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        if status.success() {
+            return Self { summary: status.to_string(), success: true };
+        }
+        if status.signal() == Some(libc::SIGKILL) && log_tail_has_clean_capcut_quit(log_path) {
+            return Self { summary: "clean exit".into(), success: true };
+        }
+        Self { summary: status.to_string(), success: false }
+    }
+
     fn unexpected(&self, user_stopped: bool) -> bool {
         !self.success && !user_stopped
     }
@@ -757,5 +790,17 @@ mod tests {
         assert!(!failed.unexpected(true));
         let successful = SessionEnded { summary: "exit status: 0".into(), success: true };
         assert!(!successful.unexpected(false));
+    }
+
+    #[test]
+    fn clean_capcut_sigkill_marker_is_detected_from_log_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("clean.log");
+        std::fs::write(&clean, "normal line\ninfo: qInstallMessageHandler end set null\n").unwrap();
+        assert!(log_tail_has_clean_capcut_quit(&clean));
+
+        let crash = dir.path().join("crash.log");
+        std::fs::write(&crash, "rosemary: fault: SIGSEGV at 0x0\n").unwrap();
+        assert!(!log_tail_has_clean_capcut_quit(&crash));
     }
 }

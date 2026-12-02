@@ -4,7 +4,7 @@
 # packaged: the launcher downloads the official macOS DMG on first run.
 pkgname=cutmary-git
 _pkgname=cutmary
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="GTK4/Libadwaita launcher that installs and runs macOS CapCut on Linux via Rosemary"
 arch=('x86_64')

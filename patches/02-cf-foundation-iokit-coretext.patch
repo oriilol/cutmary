@@ -1,5 +1,5 @@
 diff --git a/crates/corefoundation/src/api.rs b/crates/corefoundation/src/api.rs
-index 7d2c5e9a..59041823 100644
+index 7d2c5e9a..5793fbc0 100644
 --- a/crates/corefoundation/src/api.rs
 +++ b/crates/corefoundation/src/api.rs
 @@ -1758,6 +1758,39 @@ pub unsafe extern "C" fn CFSetGetTypeID() -> CFTypeID {
@@ -276,6 +276,30 @@ index 7d2c5e9a..59041823 100644
  pub unsafe extern "C" fn CFRunLoopAddSource(loop_: CFTypeRef, source: CFTypeRef, mode: CFTypeRef) {
      let (Some(l), Some(s)) = (unsafe { borrow::<RunLoop>(loop_) }, unsafe {
          borrow::<Source>(source)
+@@ -3734,6 +3987,23 @@ pub unsafe extern "C" fn CFStringCreateWithBytesNoCopy(
+     string
+ }
+ 
++/// `CFStringRef CFStringCreateFromExternalRepresentation(CFAllocatorRef,
++/// CFDataRef, CFStringEncoding)`
++pub unsafe extern "C" fn CFStringCreateFromExternalRepresentation(
++    allocator: CFAllocatorRef,
++    data: CFTypeRef,
++    encoding: u32,
++) -> CFTypeRef {
++    if data.is_null() {
++        return std::ptr::null();
++    }
++    // SAFETY: `data` is a `CFDataRef` owned by the caller for this call.
++    let bytes = unsafe { CFDataGetBytePtr(data) };
++    let length = unsafe { CFDataGetLength(data) };
++    // SAFETY: `bytes` points to `length` readable bytes inside `data`.
++    unsafe { CFStringCreateWithBytes(allocator, bytes, length, encoding, 1) }
++}
++
+ /// `CFArrayRef CFArrayCreateCopy(CFAllocatorRef, CFArrayRef)`
+ ///
+ /// Immutable, and the values are retained under the original's own callbacks -
 diff --git a/crates/corefoundation/src/diskarbitration.rs b/crates/corefoundation/src/diskarbitration.rs
 index 779f97a4..52cc9c12 100644
 --- a/crates/corefoundation/src/diskarbitration.rs
@@ -342,10 +366,18 @@ index 779f97a4..52cc9c12 100644
  }
  
 diff --git a/crates/corefoundation/src/lib.rs b/crates/corefoundation/src/lib.rs
-index 5613a609..361fb926 100644
+index 5613a609..81dba28c 100644
 --- a/crates/corefoundation/src/lib.rs
 +++ b/crates/corefoundation/src/lib.rs
-@@ -113,6 +113,9 @@ exports::exports! {
+@@ -101,6 +101,7 @@ exports::exports! {
+         "CFStringReplaceAll" => api::CFStringReplaceAll,
+         "CFStringFindAndReplace" => api::CFStringFindAndReplace,
+         "CFStringCreateWithBytesNoCopy" => api::CFStringCreateWithBytesNoCopy,
++        "CFStringCreateFromExternalRepresentation" => api::CFStringCreateFromExternalRepresentation,
+         "CFStringGetFileSystemRepresentation" => api::CFStringGetFileSystemRepresentation,
+         "CFStringGetMaximumSizeOfFileSystemRepresentation"
+             => api::CFStringGetMaximumSizeOfFileSystemRepresentation,
+@@ -113,6 +114,9 @@ exports::exports! {
          "CFArrayRemoveValueAtIndex" => api::CFArrayRemoveValueAtIndex,
          "CFArrayRemoveAllValues" => api::CFArrayRemoveAllValues,
          "CFSetGetTypeID" => api::CFSetGetTypeID,
@@ -355,7 +387,15 @@ index 5613a609..361fb926 100644
          "CFSetApplyFunction" => api::CFSetApplyFunction,
          "CFSetGetCount" => api::CFSetGetCount,
          "CFSetGetValues" => api::CFSetGetValues,
-@@ -185,6 +188,7 @@ exports::exports! {
+@@ -143,6 +147,7 @@ exports::exports! {
+         "CFUUIDCreateString" => api::CFUUIDCreateString,
+         "CFUUIDGetConstantUUIDWithBytes" => api::CFUUIDGetConstantUUIDWithBytes,
+         "CFURLGetTypeID" => api::CFURLGetTypeID,
++        "CFTimeZoneGetTypeID" => timezone::get_type_id,
+         "CFTimeZoneCopyDefault" => timezone::copy_default,
+         "CFTimeZoneCopySystem" => timezone::copy_system,
+         "CFTimeZoneCreateWithName" => timezone::create_with_name,
+@@ -185,6 +190,7 @@ exports::exports! {
          "CFRunLoopSourceSignal" => api::CFRunLoopSourceSignal,
          "CFRunLoopSourceInvalidate" => api::CFRunLoopSourceInvalidate,
          "CFRunLoopSourceIsValid" => api::CFRunLoopSourceIsValid,
@@ -363,7 +403,7 @@ index 5613a609..361fb926 100644
          "CFRunLoopAddSource" => api::CFRunLoopAddSource,
          "CFRunLoopObserverCreate" => api::CFRunLoopObserverCreate,
          "CFRunLoopObserverInvalidate" => api::CFRunLoopObserverInvalidate,
-@@ -211,6 +215,22 @@ exports::exports! {
+@@ -211,6 +217,22 @@ exports::exports! {
          "CFStringGetSystemEncoding" => api::CFStringGetSystemEncoding,
          "CFStringConvertWindowsCodepageToEncoding" => api::CFStringConvertWindowsCodepageToEncoding,
          "CFStringConvertIANACharSetNameToEncoding" => api::CFStringConvertIANACharSetNameToEncoding,
@@ -709,6 +749,112 @@ index 295160ae..8366a4a7 100644
          "SCNetworkReachabilityCreateWithAddress" => SCNetworkReachabilityCreateWithAddress,
          "SCNetworkReachabilityCreateWithName" => SCNetworkReachabilityCreateWithName,
          "SCNetworkReachabilityCreateWithAddressPair" => SCNetworkReachabilityCreateWithAddressPair,
+diff --git a/crates/corefoundation/src/timezone.rs b/crates/corefoundation/src/timezone.rs
+index be704f00..b1371102 100644
+--- a/crates/corefoundation/src/timezone.rs
++++ b/crates/corefoundation/src/timezone.rs
+@@ -37,6 +37,11 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: objc::sel::Sel) {
+     }
+ }
+ 
++/// `CFTypeID CFTimeZoneGetTypeID(void)`
++pub unsafe extern "C" fn get_type_id() -> crate::base::CFTypeID {
++    crate::base::type_id_of(class())
++}
++
+ fn new(name: &str) -> CFTypeRef {
+     // SAFETY: `Body` is the registered layout.
+     let body = unsafe { crate::base::allocate::<Body>(class()) };
+@@ -292,3 +297,35 @@ pub unsafe extern "C" fn get_name(timezone: CFTypeRef) -> CFTypeRef {
+     // SAFETY: an instance of `class()` has this layout.
+     unsafe { (*(timezone as *const Body)).name }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn timezone_type_id_matches_instance_and_external_rep_string_roundtrips() {
++        crate::bootstrap();
++        // SAFETY: valid CF objects owned by this test.
++        unsafe {
++            let tz = copy_default();
++            assert!(!tz.is_null());
++            assert_ne!(get_type_id(), 0);
++            assert_eq!(crate::api::CFGetTypeID(tz), get_type_id());
++            crate::api::CFRelease(tz);
++
++            let data = crate::collections::new_data(b"hello-cf".to_vec());
++            let s = crate::api::CFStringCreateFromExternalRepresentation(
++                std::ptr::null(),
++                data,
++                0x0800_0100, // kCFStringEncodingUTF8
++            );
++            assert!(!s.is_null());
++            assert_eq!(
++                crate::string::as_string(s).expect("utf8").utf8(),
++                b"hello-cf"
++            );
++            crate::api::CFRelease(s);
++            crate::api::CFRelease(data);
++        }
++    }
++}
+diff --git a/crates/corefoundation/src/urlresource.rs b/crates/corefoundation/src/urlresource.rs
+index 2c6ec319..564db9c9 100644
+--- a/crates/corefoundation/src/urlresource.rs
++++ b/crates/corefoundation/src/urlresource.rs
+@@ -132,6 +132,8 @@ const FILE_SIZE: &str = "NSURLFileSizeKey";
+ const VOLUME_URL: &str = "NSURLVolumeURLKey";
+ const VOLUME_TOTAL_CAPACITY: &str = "NSURLVolumeTotalCapacityKey";
+ const VOLUME_AVAILABLE_CAPACITY: &str = "NSURLVolumeAvailableCapacityKey";
++const VOLUME_CAPACITY_IMPORTANT: &str = "NSURLVolumeAvailableCapacityForImportantUsageKey";
++const VOLUME_CAPACITY_OPPORTUNISTIC: &str = "NSURLVolumeAvailableCapacityForOpportunisticUsageKey";
+ const VOLUME_IDENTIFIER: &str = "NSURLVolumeIdentifierKey";
+ const PATH: &str = "_NSURLPathKey";
+ const IS_VOLUME: &str = "NSURLIsVolumeKey";
+@@ -351,7 +353,11 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
+         FILE_SIZE => number(metadata()?.len()),
+         VOLUME_URL => crate::url::new_file_url(&volume_of(path).to_string_lossy(), true),
+         VOLUME_TOTAL_CAPACITY => number(capacity(path)?.0),
+-        VOLUME_AVAILABLE_CAPACITY => number(capacity(path)?.1),
++        // The host has no macOS purgeable-space estimate. Use the bytes
++        // actually available to this user for both usage classes.
++        VOLUME_AVAILABLE_CAPACITY | VOLUME_CAPACITY_IMPORTANT | VOLUME_CAPACITY_OPPORTUNISTIC => {
++            number(capacity(path)?.1)
++        }
+         // The volume's device number, which is exactly what the key is for:
+         // telling whether two URLs are on the same volume.
+         VOLUME_IDENTIFIER => number(device_of(path)?),
+@@ -1064,6 +1070,27 @@ mod tests {
+         assert!(available <= total);
+     }
+ 
++    #[test]
++    fn volume_capacity_usage_keys_return_available_bytes() {
++        crate::bootstrap();
++        for key in [VOLUME_CAPACITY_IMPORTANT, VOLUME_CAPACITY_OPPORTUNISTIC] {
++            let value = property("/", key).expect("a capacity for this usage");
++            let total = property("/", VOLUME_TOTAL_CAPACITY).expect("a total capacity");
++            // SAFETY: property returned two owned CFNumber objects.
++            unsafe {
++                let Some(crate::collections::Number::Integer(available)) = crate::collections::number(value) else {
++                    panic!("expected an integer capacity");
++                };
++                let Some(crate::collections::Number::Integer(total_bytes)) = crate::collections::number(total) else {
++                    panic!("expected an integer total");
++                };
++                crate::api::CFRelease(value);
++                crate::api::CFRelease(total);
++                assert!((0..=total_bytes).contains(&available));
++            }
++        }
++    }
++
+     #[test]
+     fn items_have_finders_type_identifiers() {
+         crate::bootstrap();
 diff --git a/crates/coretext/src/lib.rs b/crates/coretext/src/lib.rs
 index 6877de80..f2b552bb 100644
 --- a/crates/coretext/src/lib.rs
@@ -4311,7 +4457,7 @@ index 00000000..7517a74d
 +    }
 +}
 diff --git a/crates/foundation/src/lib.rs b/crates/foundation/src/lib.rs
-index a189df89..4978e83f 100644
+index a189df89..ae68427c 100644
 --- a/crates/foundation/src/lib.rs
 +++ b/crates/foundation/src/lib.rs
 @@ -13,7 +13,7 @@ pub mod boxed;
@@ -4343,7 +4489,15 @@ index a189df89..4978e83f 100644
  pub mod task;
  pub mod thread;
  pub mod timer;
-@@ -87,10 +90,13 @@ pub fn bootstrap() {
+@@ -57,6 +60,7 @@ pub mod unarchiver;
+ pub mod url;
+ mod urlcomponents;
+ pub mod urlsession;
++pub mod user_notifications;
+ pub mod value;
+ 
+ mod collections;
+@@ -87,10 +91,13 @@ pub fn bootstrap() {
          uuid::install();
          runtime::install();
          signature::install();
@@ -4357,7 +4511,23 @@ index a189df89..4978e83f 100644
          bundle::class::install();
          filemanager::install();
          exception::install();
-@@ -323,6 +329,13 @@ pub const CLASSES: &[&str] = &[
+@@ -110,6 +117,7 @@ pub fn bootstrap() {
+         filehandle::install();
+         task::install();
+         appleevent::install();
++        user_notifications::install();
+     });
+ }
+ 
+@@ -218,6 +226,7 @@ pub fn class_data() -> Vec<(String, u64)> {
+         .iter()
+         .chain(constant::CLASSES)
+         .chain(urlsession::CLASSES)
++        .chain(user_notifications::CLASSES)
+         .copied()
+     {
+         let Some(class) = std::ffi::CString::new(name)
+@@ -323,6 +332,13 @@ pub const CLASSES: &[&str] = &[
      "NSAppleEventManager",
      "NSAppleEventDescriptor",
      "NSMethodSignature",
@@ -4371,6 +4541,17 @@ index a189df89..4978e83f 100644
  ];
  
  // The image-resident number classes are `constant::CLASSES`, published the same
+@@ -451,6 +467,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
+         "_NSURLVolumeAvailableCapacityForImportantUsageKey",
+         "NSURLVolumeAvailableCapacityForImportantUsageKey",
+     ),
++    (
++        "_NSURLVolumeAvailableCapacityForOpportunisticUsageKey",
++        "NSURLVolumeAvailableCapacityForOpportunisticUsageKey",
++    ),
+     // Apple moved the exception names to CoreFoundation; a guest built
+     // against a newer SDK binds them there.
+     ("_NSGenericException", "NSGenericException"),
 diff --git a/crates/foundation/src/lock.rs b/crates/foundation/src/lock.rs
 new file mode 100644
 index 00000000..c3e1791e
@@ -4575,6 +4756,201 @@ index 00000000..c3e1791e
 +            "name" => get_name, c"@16@0:8";
 +            "setName:" => set_name, c"v24@0:8@16";
 +        });
++    }
++}
+diff --git a/crates/foundation/src/paths.rs b/crates/foundation/src/paths.rs
+index 50da4c2b..58b8b1d8 100644
+--- a/crates/foundation/src/paths.rs
++++ b/crates/foundation/src/paths.rs
+@@ -1,5 +1,80 @@
++use std::path::PathBuf;
++
+ use objc::object::Id;
+ 
++/// Parse a single `XDG_*_DIR="..."` line from `user-dirs.dirs`, expanding `$HOME`.
++#[cfg(not(target_os = "macos"))]
++fn parse_xdg_user_dir(contents: &str, key: &str, host_home: &std::path::Path) -> Option<PathBuf> {
++    for raw in contents.lines() {
++        let line = raw.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
++        let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix('=')) else {
++            continue;
++        };
++        let value = rest.trim().trim_matches('"');
++        if value.is_empty() {
++            return None;
++        }
++        if let Some(sub) = value.strip_prefix("$HOME/") {
++            return Some(host_home.join(sub));
++        }
++        if value == "$HOME" {
++            return Some(host_home.to_path_buf());
++        }
++        if value.starts_with('/') {
++            return Some(PathBuf::from(value));
++        }
++    }
++    None
++}
++
++/// Resolve a Linux host XDG user directory (e.g. `XDG_DESKTOP_DIR` -> `~/Desktop`),
++/// returning `Some(path)` only if that directory exists on the host.
++#[cfg(not(target_os = "macos"))]
++pub fn host_xdg_dir(key: &str, fallback: &str) -> Option<PathBuf> {
++    let host_home = PathBuf::from(std::env::var_os("HOME")?);
++    let config_file = std::env::var_os("XDG_CONFIG_HOME")
++        .filter(|v| !v.is_empty())
++        .map(PathBuf::from)
++        .unwrap_or_else(|| host_home.join(".config"))
++        .join("user-dirs.dirs");
++    let candidate = std::fs::read_to_string(&config_file)
++        .ok()
++        .and_then(|text| parse_xdg_user_dir(&text, key, &host_home))
++        .unwrap_or_else(|| host_home.join(fallback));
++    candidate.is_dir().then_some(candidate)
++}
++
++/// Map macOS user-facing personal directories (`Desktop`, `Downloads`,
++/// `Documents`, `Music`, `Pictures`) to the host Linux XDG directory exposed
++/// through `/Volumes/Host/...`, while keeping `Movies` and `Library` inside
++/// the prefix so app data (such as CapCut's `~/Movies/CapCut/User Data`) stays
++/// self-contained and compatible.
++#[cfg(not(target_os = "macos"))]
++fn host_personal_guest_path(directory: u64) -> Option<String> {
++    if std::env::var_os("ROSEMARY_ISOLATE_USER_DIRS").is_some_and(|v| v != "0") {
++        return None;
++    }
++    let (key, fallback) = match directory {
++        9 => ("XDG_DOCUMENTS_DIR", "Documents"),
++        12 => ("XDG_DESKTOP_DIR", "Desktop"),
++        15 => ("XDG_DOWNLOAD_DIR", "Downloads"),
++        18 => ("XDG_MUSIC_DIR", "Music"),
++        19 => ("XDG_PICTURES_DIR", "Pictures"),
++        _ => return None,
++    };
++    let host = host_xdg_dir(key, fallback)?;
++    let guest = prefix::ns::to_guest(&host)?;
++    guest.to_str().map(str::to_owned)
++}
++
++#[cfg(target_os = "macos")]
++fn host_personal_guest_path(_directory: u64) -> Option<String> {
++    None
++}
++
+ /// The directory a search-path constant names, relative to a domain's root.
+ ///
+ /// `None` for a constant this tree cannot place. Named rather than guessed at:
+@@ -65,10 +140,18 @@ pub(crate) fn directory_paths(directory: u64, mask: u64) -> Vec<String> {
+     let Some(relative) = relative(directory) else {
+         return Vec::new();
+     };
+-    roots(mask, true)
+-        .into_iter()
+-        .map(|root| format!("{root}/{relative}"))
+-        .collect()
++    let mut out = Vec::new();
++    if mask & 1 != 0 {
++        if let Some(host_guest) = host_personal_guest_path(directory) {
++            out.push(host_guest);
++        } else {
++            out.push(format!("{}/{relative}", crate::home_directory()));
++        }
++    }
++    for root in roots(mask & !1, true) {
++        out.push(format!("{root}/{relative}"));
++    }
++    out
+ }
+ 
+ /// `NSArray *NSSearchPathForDirectoriesInDomains(NSSearchPathDirectory,
+@@ -80,7 +163,8 @@ pub(crate) fn directory_paths(directory: u64, mask: u64) -> Vec<String> {
+ /// sending it to the wrong place.
+ unsafe extern "C" fn search_path(directory: u64, mask: u64, expand: u8) -> Id {
+     let paths: Vec<String> = match relative(directory) {
+-        Some(relative) => roots(mask, expand != 0)
++        Some(_) if expand != 0 => directory_paths(directory, mask),
++        Some(relative) => roots(mask, false)
+             .into_iter()
+             .map(|root| format!("{root}/{relative}"))
+             .collect(),
+@@ -128,6 +212,43 @@ pub fn ensure_standard_directories() {
+     ] {
+         let _ = std::fs::create_dir_all(home.join(relative));
+     }
++    if std::env::var_os("ROSEMARY_ISOLATE_USER_DIRS").is_some_and(|v| v != "0") {
++        return;
++    }
++    // Bridge standard macOS personal folders inside the prefix (`~/Desktop`,
++    // `~/Downloads`, `~/Documents`, `~/Music`, `~/Pictures`) to the user's real
++    // Linux XDG folders whenever the prefix slot is absent or an empty dir, so
++    // guests that hardcode `~/Desktop` still write where Linux users expect.
++    for (mac_name, xdg_key, fallback) in [
++        ("Desktop", "XDG_DESKTOP_DIR", "Desktop"),
++        ("Downloads", "XDG_DOWNLOAD_DIR", "Downloads"),
++        ("Documents", "XDG_DOCUMENTS_DIR", "Documents"),
++        ("Music", "XDG_MUSIC_DIR", "Music"),
++        ("Pictures", "XDG_PICTURES_DIR", "Pictures"),
++    ] {
++        let Some(target) = host_xdg_dir(xdg_key, fallback) else {
++            continue;
++        };
++        let slot = home.join(mac_name);
++        if slot == target {
++            continue;
++        }
++        match std::fs::symlink_metadata(&slot) {
++            Err(_) => {
++                let _ = std::os::unix::fs::symlink(&target, &slot);
++            }
++            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
++                let is_empty = std::fs::read_dir(&slot)
++                    .ok()
++                    .and_then(|mut it| it.next().map(|_| false).or(Some(true)))
++                    .unwrap_or(false);
++                if is_empty && std::fs::remove_dir(&slot).is_ok() {
++                    let _ = std::os::unix::fs::symlink(&target, &slot);
++                }
++            }
++            Ok(_) => {}
++        }
++    }
+ }
+ 
+ unsafe extern "C" fn temporary_directory() -> Id {
+@@ -147,3 +268,32 @@ exports::exports! {
+         "NSTemporaryDirectory" => temporary_directory,
+     }
+ }
++
++#[cfg(all(test, not(target_os = "macos")))]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_xdg_user_dirs_with_home_expansion_and_absolute_paths() {
++        let home = PathBuf::from("/home/clio");
++        let sample = "\
++# comment
++XDG_DESKTOP_DIR=\"$HOME/Escritorio\"
++XDG_VIDEOS_DIR=\"/mnt/media/Videos\"
++XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"
++";
++        assert_eq!(
++            parse_xdg_user_dir(sample, "XDG_DESKTOP_DIR", &home),
++            Some(PathBuf::from("/home/clio/Escritorio"))
++        );
++        assert_eq!(
++            parse_xdg_user_dir(sample, "XDG_VIDEOS_DIR", &home),
++            Some(PathBuf::from("/mnt/media/Videos"))
++        );
++        assert_eq!(
++            parse_xdg_user_dir(sample, "XDG_DOWNLOAD_DIR", &home),
++            Some(PathBuf::from("/home/clio/Downloads"))
++        );
++        assert_eq!(parse_xdg_user_dir(sample, "XDG_MUSIC_DIR", &home), None);
 +    }
 +}
 diff --git a/crates/foundation/src/runtime.rs b/crates/foundation/src/runtime.rs
@@ -7110,6 +7486,852 @@ index 25c8170c..aa253172 100644
      });
  }
  
+diff --git a/crates/foundation/src/user_notifications.rs b/crates/foundation/src/user_notifications.rs
+new file mode 100644
+index 00000000..8ed7cf84
+--- /dev/null
++++ b/crates/foundation/src/user_notifications.rs
+@@ -0,0 +1,840 @@
++//! macOS desktop notifications (`UserNotifications.framework` and
++//! `Foundation`'s `NSUserNotification` / `NSUserNotificationCenter`) bridged
++//! to native Linux desktop notifications (`notify-send` / `org.freedesktop.Notifications`).
++
++use std::collections::HashMap;
++#[cfg(not(test))]
++use std::process::{Command, Stdio};
++use std::sync::{LazyLock, Mutex, OnceLock};
++
++use corefoundation::base::CFTypeRef;
++use objc::object::Id;
++use objc::sel::Sel;
++
++use crate::define::{class_methods, methods};
++
++pub(crate) const CLASSES: &[&str] = &[
++    "NSUserNotification",
++    "NSUserNotificationCenter",
++    "UNUserNotificationCenter",
++    "UNNotificationSettings",
++    "UNNotificationContent",
++    "UNMutableNotificationContent",
++    "UNNotificationRequest",
++    "UNNotificationSound",
++    "UNNotificationAction",
++    "UNNotificationCategory",
++    "UNNotification",
++    "UNNotificationResponse",
++    "UNNotificationTrigger",
++    "UNTimeIntervalNotificationTrigger",
++];
++
++// `UNAuthorizationStatusAuthorized` and `UNNotificationSettingEnabled` are both 2.
++const UN_AUTHORIZATION_STATUS_AUTHORIZED: i64 = 2;
++const UN_NOTIFICATION_SETTING_ENABLED: i64 = 2;
++const UN_ALERT_STYLE_BANNER: i64 = 1;
++
++#[derive(Default)]
++struct ContentState {
++    title: usize,
++    subtitle: usize,
++    body: usize,
++    identifier: usize,
++    sound: usize,
++    badge: usize,
++    user_info: usize,
++    category_identifier: usize,
++    thread_identifier: usize,
++}
++
++impl Drop for ContentState {
++    fn drop(&mut self) {
++        for slot in [
++            self.title,
++            self.subtitle,
++            self.body,
++            self.identifier,
++            self.sound,
++            self.badge,
++            self.user_info,
++            self.category_identifier,
++            self.thread_identifier,
++        ] {
++            if slot != 0 {
++                objc::arc::release(slot as Id);
++            }
++        }
++    }
++}
++
++#[derive(Default)]
++struct RequestState {
++    identifier: usize,
++    content: usize,
++    trigger: usize,
++}
++
++impl Drop for RequestState {
++    fn drop(&mut self) {
++        for slot in [self.identifier, self.content, self.trigger] {
++            if slot != 0 {
++                objc::arc::release(slot as Id);
++            }
++        }
++    }
++}
++
++static CONTENTS: LazyLock<Mutex<HashMap<usize, ContentState>>> =
++    LazyLock::new(|| Mutex::new(HashMap::new()));
++static REQUESTS: LazyLock<Mutex<HashMap<usize, RequestState>>> =
++    LazyLock::new(|| Mutex::new(HashMap::new()));
++static UN_DELEGATE: Mutex<usize> = Mutex::new(0);
++static NS_DELEGATE: Mutex<usize> = Mutex::new(0);
++
++#[cfg(test)]
++static TEST_DELIVERED: LazyLock<Mutex<Vec<(String, String, String)>>> =
++    LazyLock::new(|| Mutex::new(Vec::new()));
++
++fn retain_slot(slot: &mut usize, value: Id) {
++    let old = *slot;
++    *slot = if value.is_null() {
++        0
++    } else {
++        objc::arc::retain(value) as usize
++    };
++    if old != 0 {
++        objc::arc::release(old as Id);
++    }
++}
++
++fn nsstring_to_rust(value: Id) -> Option<String> {
++    if value.is_null() {
++        return None;
++    }
++    let raw = unsafe { crate::string::bytes(value) };
++    let s = String::from_utf8_lossy(&raw).into_owned();
++    (!s.is_empty()).then_some(s)
++}
++
++fn format_notification(
++    app_name: &str,
++    title: Option<String>,
++    subtitle: Option<String>,
++    body: Option<String>,
++) -> Option<(String, String)> {
++    let summary = title
++        .as_deref()
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++        .map(ToOwned::to_owned);
++    let mut parts = Vec::new();
++    if let Some(sub) = subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
++        parts.push(sub.to_owned());
++    }
++    if let Some(msg) = body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
++        parts.push(msg.to_owned());
++    }
++    let message = parts.join("\n");
++    if summary.is_none() && message.is_empty() {
++        return None;
++    }
++    Some((summary.unwrap_or_else(|| app_name.to_owned()), message))
++}
++
++fn dispatch_desktop_notification(
++    title: Option<String>,
++    subtitle: Option<String>,
++    body: Option<String>,
++) {
++    let app_name = crate::bundle::main()
++        .and_then(|layout| layout.display_name())
++        .filter(|name| !name.is_empty())
++        .unwrap_or("Rosemary")
++        .to_owned();
++    let Some((summary, message)) = format_notification(&app_name, title, subtitle, body) else {
++        return;
++    };
++
++    #[cfg(test)]
++    {
++        TEST_DELIVERED
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push((app_name, summary, message));
++        return;
++    }
++
++    #[cfg(not(test))]
++    {
++        if std::env::var_os("ROSEMARY_NO_NOTIFICATIONS").is_some_and(|v| v != "0" && !v.is_empty())
++        {
++            return;
++        }
++        let _ = std::thread::Builder::new()
++            .name("rosemary-notify".into())
++            .spawn(move || send_linux_notification(&app_name, &summary, &message));
++    }
++}
++
++#[cfg(not(test))]
++fn send_linux_notification(app_name: &str, summary: &str, message: &str) {
++    let mut cmd = Command::new("notify-send");
++    cmd.arg("-a")
++        .arg(app_name)
++        .arg("--")
++        .arg(summary)
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null());
++    if !message.is_empty() {
++        cmd.arg(message);
++    }
++    match cmd.status() {
++        Ok(status) if status.success() => return,
++        Ok(_) => return,
++        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return,
++        Err(_) => {}
++    }
++
++    let _ = Command::new("gdbus")
++        .args([
++            "call",
++            "--session",
++            "--dest",
++            "org.freedesktop.Notifications",
++            "--object-path",
++            "/org/freedesktop/Notifications",
++            "--method",
++            "org.freedesktop.Notifications.Notify",
++            app_name,
++            "0",
++            "",
++            summary,
++            message,
++            "[]",
++            "{}",
++            "5000",
++        ])
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .status();
++}
++
++fn empty_array() -> Id {
++    let array = corefoundation::collections::new_array(
++        &[],
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    unsafe { corefoundation::api::CFAutorelease(array as CFTypeRef) as Id }
++}
++
++fn empty_set() -> Id {
++    let set = corefoundation::collections::new_set(
++        &[],
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++    );
++    unsafe { corefoundation::api::CFAutorelease(set as CFTypeRef) as Id }
++}
++
++fn alloc_instance(name: &std::ffi::CStr) -> Id {
++    let Some(class) = objc::class::lookup(name) else {
++        return std::ptr::null_mut();
++    };
++    objc::object::create_instance(class, 0)
++}
++
++// ---------------------------------------------------------------------------
++// Content / NSUserNotification accessors
++// ---------------------------------------------------------------------------
++
++macro_rules! content_accessors {
++    ($get:ident, $set:ident, $field:ident) => {
++        unsafe extern "C" fn $get(receiver: Id, _sel: Sel) -> Id {
++            if receiver.is_null() {
++                return std::ptr::null_mut();
++            }
++            let table = CONTENTS.lock().unwrap_or_else(|e| e.into_inner());
++            table
++                .get(&(receiver as usize))
++                .map_or(std::ptr::null_mut(), |state| state.$field as Id)
++        }
++
++        unsafe extern "C" fn $set(receiver: Id, _sel: Sel, value: Id) {
++            if receiver.is_null() {
++                return;
++            }
++            let mut table = CONTENTS.lock().unwrap_or_else(|e| e.into_inner());
++            let state = table.entry(receiver as usize).or_default();
++            retain_slot(&mut state.$field, value);
++        }
++    };
++}
++
++content_accessors!(content_title, content_set_title, title);
++content_accessors!(content_subtitle, content_set_subtitle, subtitle);
++content_accessors!(content_body, content_set_body, body);
++content_accessors!(content_identifier, content_set_identifier, identifier);
++content_accessors!(content_sound, content_set_sound, sound);
++content_accessors!(content_badge, content_set_badge, badge);
++content_accessors!(content_user_info, content_set_user_info, user_info);
++content_accessors!(
++    content_category_id,
++    content_set_category_id,
++    category_identifier
++);
++content_accessors!(
++    content_thread_id,
++    content_set_thread_id,
++    thread_identifier
++);
++
++unsafe extern "C" fn content_copy_with_zone(receiver: Id, _sel: Sel, _zone: Id) -> Id {
++    if receiver.is_null() {
++        return std::ptr::null_mut();
++    }
++    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
++        return std::ptr::null_mut();
++    };
++    let copy = objc::object::create_instance(class, 0);
++    if copy.is_null() {
++        return std::ptr::null_mut();
++    }
++    let mut table = CONTENTS.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(src) = table.get(&(receiver as usize)) {
++        let mut dst = ContentState::default();
++        retain_slot(&mut dst.title, src.title as Id);
++        retain_slot(&mut dst.subtitle, src.subtitle as Id);
++        retain_slot(&mut dst.body, src.body as Id);
++        retain_slot(&mut dst.identifier, src.identifier as Id);
++        retain_slot(&mut dst.sound, src.sound as Id);
++        retain_slot(&mut dst.badge, src.badge as Id);
++        retain_slot(&mut dst.user_info, src.user_info as Id);
++        retain_slot(&mut dst.category_identifier, src.category_identifier as Id);
++        retain_slot(&mut dst.thread_identifier, src.thread_identifier as Id);
++        table.insert(copy as usize, dst);
++    }
++    copy
++}
++
++unsafe extern "C" fn content_mutable_copy_with_zone(receiver: Id, _sel: Sel, _zone: Id) -> Id {
++    let copy = alloc_instance(c"UNMutableNotificationContent");
++    if copy.is_null() || receiver.is_null() {
++        return copy;
++    }
++    let mut table = CONTENTS.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(src) = table.get(&(receiver as usize)) {
++        let mut dst = ContentState::default();
++        retain_slot(&mut dst.title, src.title as Id);
++        retain_slot(&mut dst.subtitle, src.subtitle as Id);
++        retain_slot(&mut dst.body, src.body as Id);
++        retain_slot(&mut dst.identifier, src.identifier as Id);
++        retain_slot(&mut dst.sound, src.sound as Id);
++        retain_slot(&mut dst.badge, src.badge as Id);
++        retain_slot(&mut dst.user_info, src.user_info as Id);
++        retain_slot(&mut dst.category_identifier, src.category_identifier as Id);
++        retain_slot(&mut dst.thread_identifier, src.thread_identifier as Id);
++        table.insert(copy as usize, dst);
++    }
++    copy
++}
++
++unsafe extern "C" fn content_dealloc(receiver: Id, _sel: Sel) {
++    if !receiver.is_null() {
++        CONTENTS
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .remove(&(receiver as usize));
++        objc::arc::finalize(receiver);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// UNNotificationRequest
++// ---------------------------------------------------------------------------
++
++unsafe extern "C" fn request_with_id_content_trigger(
++    _class: Id,
++    _sel: Sel,
++    identifier: Id,
++    content: Id,
++    trigger: Id,
++) -> Id {
++    let req = alloc_instance(c"UNNotificationRequest");
++    if req.is_null() {
++        return std::ptr::null_mut();
++    }
++    let mut state = RequestState::default();
++    retain_slot(&mut state.identifier, identifier);
++    retain_slot(&mut state.content, content);
++    retain_slot(&mut state.trigger, trigger);
++    REQUESTS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .insert(req as usize, state);
++    objc::arc::autorelease(req)
++}
++
++unsafe extern "C" fn request_identifier(receiver: Id, _sel: Sel) -> Id {
++    REQUESTS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .get(&(receiver as usize))
++        .map_or(std::ptr::null_mut(), |s| s.identifier as Id)
++}
++
++unsafe extern "C" fn request_content(receiver: Id, _sel: Sel) -> Id {
++    REQUESTS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .get(&(receiver as usize))
++        .map_or(std::ptr::null_mut(), |s| s.content as Id)
++}
++
++unsafe extern "C" fn request_trigger(receiver: Id, _sel: Sel) -> Id {
++    REQUESTS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .get(&(receiver as usize))
++        .map_or(std::ptr::null_mut(), |s| s.trigger as Id)
++}
++
++unsafe extern "C" fn request_dealloc(receiver: Id, _sel: Sel) {
++    if !receiver.is_null() {
++        REQUESTS
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .remove(&(receiver as usize));
++        objc::arc::finalize(receiver);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// UNNotificationSettings
++// ---------------------------------------------------------------------------
++
++unsafe extern "C" fn settings_auth_status(_receiver: Id, _sel: Sel) -> i64 {
++    UN_AUTHORIZATION_STATUS_AUTHORIZED
++}
++
++unsafe extern "C" fn settings_enabled(_receiver: Id, _sel: Sel) -> i64 {
++    UN_NOTIFICATION_SETTING_ENABLED
++}
++
++unsafe extern "C" fn settings_alert_style(_receiver: Id, _sel: Sel) -> i64 {
++    UN_ALERT_STYLE_BANNER
++}
++
++unsafe extern "C" fn settings_zero(_receiver: Id, _sel: Sel) -> i64 {
++    0
++}
++
++// ---------------------------------------------------------------------------
++// UNUserNotificationCenter
++// ---------------------------------------------------------------------------
++
++unsafe extern "C" fn un_current_center(_class: Id, _sel: Sel) -> Id {
++    static CENTER: OnceLock<usize> = OnceLock::new();
++    *CENTER.get_or_init(|| {
++        let obj = alloc_instance(c"UNUserNotificationCenter");
++        if !obj.is_null() {
++            objc::arc::make_immortal(obj);
++        }
++        obj as usize
++    }) as Id
++}
++
++unsafe extern "C" fn un_delegate(_receiver: Id, _sel: Sel) -> Id {
++    *UN_DELEGATE.lock().unwrap_or_else(|e| e.into_inner()) as Id
++}
++
++unsafe extern "C" fn un_set_delegate(_receiver: Id, _sel: Sel, delegate: Id) {
++    *UN_DELEGATE.lock().unwrap_or_else(|e| e.into_inner()) = delegate as usize;
++}
++
++unsafe extern "C" fn un_request_authorization(
++    _receiver: Id,
++    _sel: Sel,
++    _options: u64,
++    handler: Id,
++) {
++    if handler.is_null() {
++        return;
++    }
++    let copied = objc::block::copy(handler);
++    if let Some(invoke) = unsafe { objc::block::invoke(copied) } {
++        let call: unsafe extern "C" fn(Id, u8, Id) = unsafe { std::mem::transmute(invoke) };
++        unsafe { call(copied, 1, std::ptr::null_mut()) };
++    }
++    objc::block::release(copied);
++}
++
++unsafe extern "C" fn un_get_notification_settings(_receiver: Id, _sel: Sel, handler: Id) {
++    if handler.is_null() {
++        return;
++    }
++    let settings = alloc_instance(c"UNNotificationSettings");
++    let copied = objc::block::copy(handler);
++    if let Some(invoke) = unsafe { objc::block::invoke(copied) } {
++        let call: unsafe extern "C" fn(Id, Id) = unsafe { std::mem::transmute(invoke) };
++        unsafe { call(copied, settings) };
++    }
++    objc::block::release(copied);
++    if !settings.is_null() {
++        objc::arc::release(settings);
++    }
++}
++
++unsafe extern "C" fn un_add_notification_request(
++    _receiver: Id,
++    _sel: Sel,
++    request: Id,
++    handler: Id,
++) {
++    if !request.is_null() {
++        let content = REQUESTS
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .get(&(request as usize))
++            .map(|r| r.content as Id)
++            .unwrap_or(std::ptr::null_mut());
++        if !content.is_null() {
++            let (title, subtitle, body) = {
++                let table = CONTENTS.lock().unwrap_or_else(|e| e.into_inner());
++                table.get(&(content as usize)).map_or((None, None, None), |c| {
++                    (
++                        nsstring_to_rust(c.title as Id),
++                        nsstring_to_rust(c.subtitle as Id),
++                        nsstring_to_rust(c.body as Id),
++                    )
++                })
++            };
++            dispatch_desktop_notification(title, subtitle, body);
++        }
++    }
++    if !handler.is_null() {
++        let copied = objc::block::copy(handler);
++        if let Some(invoke) = unsafe { objc::block::invoke(copied) } {
++            let call: unsafe extern "C" fn(Id, Id) = unsafe { std::mem::transmute(invoke) };
++            unsafe { call(copied, std::ptr::null_mut()) };
++        }
++        objc::block::release(copied);
++    }
++}
++
++unsafe extern "C" fn un_get_empty_array_handler(_receiver: Id, _sel: Sel, handler: Id) {
++    if handler.is_null() {
++        return;
++    }
++    let copied = objc::block::copy(handler);
++    if let Some(invoke) = unsafe { objc::block::invoke(copied) } {
++        let call: unsafe extern "C" fn(Id, Id) = unsafe { std::mem::transmute(invoke) };
++        unsafe { call(copied, empty_array()) };
++    }
++    objc::block::release(copied);
++}
++
++unsafe extern "C" fn un_get_empty_set_handler(_receiver: Id, _sel: Sel, handler: Id) {
++    if handler.is_null() {
++        return;
++    }
++    let copied = objc::block::copy(handler);
++    if let Some(invoke) = unsafe { objc::block::invoke(copied) } {
++        let call: unsafe extern "C" fn(Id, Id) = unsafe { std::mem::transmute(invoke) };
++        unsafe { call(copied, empty_set()) };
++    }
++    objc::block::release(copied);
++}
++
++unsafe extern "C" fn noop_void(_receiver: Id, _sel: Sel) {}
++unsafe extern "C" fn noop_obj(_receiver: Id, _sel: Sel, _arg: Id) {}
++unsafe extern "C" fn return_nil(_receiver: Id, _sel: Sel) -> Id {
++    std::ptr::null_mut()
++}
++unsafe extern "C" fn return_nil_obj(_receiver: Id, _sel: Sel, _arg: Id) -> Id {
++    std::ptr::null_mut()
++}
++unsafe extern "C" fn return_nil_action(
++    _receiver: Id,
++    _sel: Sel,
++    _id: Id,
++    _title: Id,
++    _options: u64,
++) -> Id {
++    std::ptr::null_mut()
++}
++unsafe extern "C" fn return_nil_category(
++    _receiver: Id,
++    _sel: Sel,
++    _id: Id,
++    _actions: Id,
++    _intents: Id,
++    _options: u64,
++) -> Id {
++    std::ptr::null_mut()
++}
++unsafe extern "C" fn un_time_interval_trigger(
++    _class: Id,
++    _sel: Sel,
++    _interval: f64,
++    _repeats: u8,
++) -> Id {
++    let trigger = alloc_instance(c"UNTimeIntervalNotificationTrigger");
++    if trigger.is_null() {
++        return std::ptr::null_mut();
++    }
++    objc::arc::autorelease(trigger)
++}
++
++unsafe extern "C" fn un_default_sound(_class: Id, _sel: Sel) -> Id {
++    static SOUND: OnceLock<usize> = OnceLock::new();
++    *SOUND.get_or_init(|| {
++        let obj = alloc_instance(c"UNNotificationSound");
++        if !obj.is_null() {
++            objc::arc::make_immortal(obj);
++        }
++        obj as usize
++    }) as Id
++}
++
++// ---------------------------------------------------------------------------
++// NSUserNotificationCenter (legacy Foundation API used by Qt / libqcocoa)
++// ---------------------------------------------------------------------------
++
++unsafe extern "C" fn ns_default_center(_class: Id, _sel: Sel) -> Id {
++    static CENTER: OnceLock<usize> = OnceLock::new();
++    *CENTER.get_or_init(|| {
++        let obj = alloc_instance(c"NSUserNotificationCenter");
++        if !obj.is_null() {
++            objc::arc::make_immortal(obj);
++        }
++        obj as usize
++    }) as Id
++}
++
++unsafe extern "C" fn ns_delegate(_receiver: Id, _sel: Sel) -> Id {
++    *NS_DELEGATE.lock().unwrap_or_else(|e| e.into_inner()) as Id
++}
++
++unsafe extern "C" fn ns_set_delegate(_receiver: Id, _sel: Sel, delegate: Id) {
++    *NS_DELEGATE.lock().unwrap_or_else(|e| e.into_inner()) = delegate as usize;
++}
++
++unsafe extern "C" fn ns_deliver_notification(_receiver: Id, _sel: Sel, notification: Id) {
++    if notification.is_null() {
++        return;
++    }
++    let (title, subtitle, body) = {
++        let table = CONTENTS.lock().unwrap_or_else(|e| e.into_inner());
++        table
++            .get(&(notification as usize))
++            .map_or((None, None, None), |c| {
++                (
++                    nsstring_to_rust(c.title as Id),
++                    nsstring_to_rust(c.subtitle as Id),
++                    nsstring_to_rust(c.body as Id),
++                )
++            })
++    };
++    dispatch_desktop_notification(title, subtitle, body);
++}
++
++unsafe extern "C" fn ns_empty_array(_receiver: Id, _sel: Sel) -> Id {
++    empty_array()
++}
++
++pub(crate) fn install() {
++    let ns_notif = corefoundation::base::abstract_class(c"NSUserNotification", None);
++    methods!(ns_notif, {
++        "title" => content_title, c"@16@0:8";
++        "setTitle:" => content_set_title, c"v24@0:8@16";
++        "subtitle" => content_subtitle, c"@16@0:8";
++        "setSubtitle:" => content_set_subtitle, c"v24@0:8@16";
++        "informativeText" => content_body, c"@16@0:8";
++        "setInformativeText:" => content_set_body, c"v24@0:8@16";
++        "identifier" => content_identifier, c"@16@0:8";
++        "setIdentifier:" => content_set_identifier, c"v24@0:8@16";
++        "soundName" => content_sound, c"@16@0:8";
++        "setSoundName:" => content_set_sound, c"v24@0:8@16";
++        "userInfo" => content_user_info, c"@16@0:8";
++        "setUserInfo:" => content_set_user_info, c"v24@0:8@16";
++        "copyWithZone:" => content_copy_with_zone, c"@24@0:8^{_NSZone=}16";
++        "dealloc" => content_dealloc, c"v16@0:8";
++    });
++
++    let ns_center = corefoundation::base::abstract_class(c"NSUserNotificationCenter", None);
++    class_methods!(ns_center, {
++        "defaultUserNotificationCenter" => ns_default_center, c"@16@0:8";
++    });
++    methods!(ns_center, {
++        "delegate" => ns_delegate, c"@16@0:8";
++        "setDelegate:" => ns_set_delegate, c"v24@0:8@16";
++        "deliverNotification:" => ns_deliver_notification, c"v24@0:8@16";
++        "scheduleNotification:" => ns_deliver_notification, c"v24@0:8@16";
++        "removeDeliveredNotification:" => noop_obj, c"v24@0:8@16";
++        "removeAllDeliveredNotifications" => noop_void, c"v16@0:8";
++        "removeScheduledNotification:" => noop_obj, c"v24@0:8@16";
++        "deliveredNotifications" => ns_empty_array, c"@16@0:8";
++        "scheduledNotifications" => ns_empty_array, c"@16@0:8";
++    });
++
++    let un_content = corefoundation::base::abstract_class(c"UNNotificationContent", None);
++    methods!(un_content, {
++        "title" => content_title, c"@16@0:8";
++        "subtitle" => content_subtitle, c"@16@0:8";
++        "body" => content_body, c"@16@0:8";
++        "sound" => content_sound, c"@16@0:8";
++        "badge" => content_badge, c"@16@0:8";
++        "userInfo" => content_user_info, c"@16@0:8";
++        "categoryIdentifier" => content_category_id, c"@16@0:8";
++        "threadIdentifier" => content_thread_id, c"@16@0:8";
++        "copyWithZone:" => content_copy_with_zone, c"@24@0:8^{_NSZone=}16";
++        "mutableCopyWithZone:" => content_mutable_copy_with_zone, c"@24@0:8^{_NSZone=}16";
++        "dealloc" => content_dealloc, c"v16@0:8";
++    });
++
++    let un_mutable =
++        corefoundation::base::abstract_class(c"UNMutableNotificationContent", Some(un_content));
++    methods!(un_mutable, {
++        "setTitle:" => content_set_title, c"v24@0:8@16";
++        "setSubtitle:" => content_set_subtitle, c"v24@0:8@16";
++        "setBody:" => content_set_body, c"v24@0:8@16";
++        "setSound:" => content_set_sound, c"v24@0:8@16";
++        "setBadge:" => content_set_badge, c"v24@0:8@16";
++        "setUserInfo:" => content_set_user_info, c"v24@0:8@16";
++        "setCategoryIdentifier:" => content_set_category_id, c"v24@0:8@16";
++        "setThreadIdentifier:" => content_set_thread_id, c"v24@0:8@16";
++    });
++
++    let un_request = corefoundation::base::abstract_class(c"UNNotificationRequest", None);
++    class_methods!(un_request, {
++        "requestWithIdentifier:content:trigger:" => request_with_id_content_trigger, c"@40@0:8@16@24@32";
++    });
++    methods!(un_request, {
++        "identifier" => request_identifier, c"@16@0:8";
++        "content" => request_content, c"@16@0:8";
++        "trigger" => request_trigger, c"@16@0:8";
++        "dealloc" => request_dealloc, c"v16@0:8";
++    });
++
++    let un_settings = corefoundation::base::abstract_class(c"UNNotificationSettings", None);
++    methods!(un_settings, {
++        "authorizationStatus" => settings_auth_status, c"q16@0:8";
++        "alertSetting" => settings_enabled, c"q16@0:8";
++        "soundSetting" => settings_enabled, c"q16@0:8";
++        "badgeSetting" => settings_enabled, c"q16@0:8";
++        "notificationCenterSetting" => settings_enabled, c"q16@0:8";
++        "lockScreenSetting" => settings_enabled, c"q16@0:8";
++        "carPlaySetting" => settings_zero, c"q16@0:8";
++        "criticalAlertSetting" => settings_zero, c"q16@0:8";
++        "announcementSetting" => settings_zero, c"q16@0:8";
++        "alertStyle" => settings_alert_style, c"q16@0:8";
++        "showPreviewsSetting" => settings_zero, c"q16@0:8";
++    });
++
++    let un_center = corefoundation::base::abstract_class(c"UNUserNotificationCenter", None);
++    class_methods!(un_center, {
++        "currentNotificationCenter" => un_current_center, c"@16@0:8";
++    });
++    methods!(un_center, {
++        "delegate" => un_delegate, c"@16@0:8";
++        "setDelegate:" => un_set_delegate, c"v24@0:8@16";
++        "requestAuthorizationWithOptions:completionHandler:" => un_request_authorization, c"v32@0:8Q16@?24";
++        "getNotificationSettingsWithCompletionHandler:" => un_get_notification_settings, c"v24@0:8@?16";
++        "addNotificationRequest:withCompletionHandler:" => un_add_notification_request, c"v32@0:8@16@?24";
++        "setNotificationCategories:" => noop_obj, c"v24@0:8@16";
++        "getNotificationCategoriesWithCompletionHandler:" => un_get_empty_set_handler, c"v24@0:8@?16";
++        "getPendingNotificationRequestsWithCompletionHandler:" => un_get_empty_array_handler, c"v24@0:8@?16";
++        "getDeliveredNotificationsWithCompletionHandler:" => un_get_empty_array_handler, c"v24@0:8@?16";
++        "removePendingNotificationRequestsWithIdentifiers:" => noop_obj, c"v24@0:8@16";
++        "removeAllPendingNotificationRequests" => noop_void, c"v16@0:8";
++        "removeDeliveredNotificationsWithIdentifiers:" => noop_obj, c"v24@0:8@16";
++        "removeAllDeliveredNotifications" => noop_void, c"v16@0:8";
++    });
++
++    let un_sound = corefoundation::base::abstract_class(c"UNNotificationSound", None);
++    class_methods!(un_sound, {
++        "defaultSound" => un_default_sound, c"@16@0:8";
++        "soundNamed:" => return_nil_obj, c"@24@0:8@16";
++    });
++
++    let un_trigger = corefoundation::base::abstract_class(c"UNNotificationTrigger", None);
++    let un_ti_trigger =
++        corefoundation::base::abstract_class(c"UNTimeIntervalNotificationTrigger", Some(un_trigger));
++    class_methods!(un_ti_trigger, {
++        "triggerWithTimeInterval:repeats:" => un_time_interval_trigger, c"@28@0:8d16c24";
++    });
++
++    let un_action = corefoundation::base::abstract_class(c"UNNotificationAction", None);
++    class_methods!(un_action, {
++        "actionWithIdentifier:title:options:" => return_nil_action, c"@40@0:8@16@24Q32";
++    });
++
++    let un_category = corefoundation::base::abstract_class(c"UNNotificationCategory", None);
++    class_methods!(un_category, {
++        "categoryWithIdentifier:actions:intentIdentifiers:options:" => return_nil_category, c"@48@0:8@16@24@32Q40";
++    });
++
++    let un_notif = corefoundation::base::abstract_class(c"UNNotification", None);
++    methods!(un_notif, {
++        "request" => return_nil, c"@16@0:8";
++        "date" => return_nil, c"@16@0:8";
++    });
++
++    let un_response = corefoundation::base::abstract_class(c"UNNotificationResponse", None);
++    methods!(un_response, {
++        "notification" => return_nil, c"@16@0:8";
++        "actionIdentifier" => return_nil, c"@16@0:8";
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn un_and_ns_notifications_format_and_deliver() {
++        crate::bootstrap();
++        TEST_DELIVERED.lock().unwrap().clear();
++
++        let content = alloc_instance(c"UNMutableNotificationContent");
++        let title = crate::string::from_str("Export complete");
++        let body = crate::string::from_str("1125.mp4 saved to Videos");
++        unsafe {
++            content_set_title(content, objc::sel::get("setTitle:"), title);
++            content_set_body(content, objc::sel::get("setBody:"), body);
++        }
++        let id_str = crate::string::from_str("export-1");
++        let req = unsafe {
++            request_with_id_content_trigger(
++                std::ptr::null_mut(),
++                objc::sel::get("requestWithIdentifier:content:trigger:"),
++                id_str,
++                content,
++                std::ptr::null_mut(),
++            )
++        };
++        let center = unsafe {
++            un_current_center(
++                std::ptr::null_mut(),
++                objc::sel::get("currentNotificationCenter"),
++            )
++        };
++        assert!(!center.is_null());
++        unsafe {
++            un_add_notification_request(
++                center,
++                objc::sel::get("addNotificationRequest:withCompletionHandler:"),
++                req,
++                std::ptr::null_mut(),
++            );
++        }
++
++        let delivered = TEST_DELIVERED.lock().unwrap();
++        assert_eq!(delivered.len(), 1);
++        assert_eq!(delivered[0].1, "Export complete");
++        assert_eq!(delivered[0].2, "1125.mp4 saved to Videos");
++    }
++}
 diff --git a/crates/foundation/tests/string_init.rs b/crates/foundation/tests/string_init.rs
 index 28cc224c..b403c888 100644
 --- a/crates/foundation/tests/string_init.rs
@@ -7232,10 +8454,180 @@ index 8029edf8..08b77bef 100644
          "IOPSCopyPowerSourcesList" => IOPSCopyPowerSourcesList,
          "IOPSGetPowerSourceDescription" => IOPSGetPowerSourceDescription,
 diff --git a/crates/iokit/src/registry.rs b/crates/iokit/src/registry.rs
-index 1264cf20..bc339856 100644
+index 1264cf20..e23d5769 100644
 --- a/crates/iokit/src/registry.rs
 +++ b/crates/iokit/src/registry.rs
-@@ -728,10 +728,30 @@ pub unsafe extern "C" fn IODisplayCreateInfoDictionary(
+@@ -20,6 +20,10 @@ const SUCCESS: IOReturn = 0;
+ /// and distinct from `kIOReturnError` so a caller that tells them apart can.
+ const NO_DEVICE: IOReturn = 0xe000_02c0u32 as i32;
+ 
++/// Synthetic service handle for `IOPlatformExpertDevice`, kept below the
++/// `0x8000_0000` iterator range and distinct from positive SDL HID instance IDs.
++const PLATFORM_EXPERT_SERVICE: IoObject = 0x7fff_0001;
++
+ /// Iterator handles are kept separate from the positive SDL instance ids used
+ /// as synthetic `io_service_t`s.
+ static NEXT_ITERATOR: AtomicU32 = AtomicU32::new(0x8000_0000);
+@@ -117,11 +121,14 @@ unsafe fn matching_services(matching: CFTypeRef) -> Vec<u32> {
+         value
+     };
+     let provider = get(b"IOProviderClass");
+-    if let Some(provider) = unsafe { corefoundation::string::as_string(provider) }
+-        && ![b"IOHIDDevice".as_slice(), b"IOHIDDevice2".as_slice()]
+-            .contains(&provider.utf8().as_slice())
+-    {
+-        return Vec::new();
++    if let Some(provider) = unsafe { corefoundation::string::as_string(provider) } {
++        let name = provider.utf8();
++        if name.as_slice() == b"IOPlatformExpertDevice" {
++            return vec![PLATFORM_EXPERT_SERVICE];
++        }
++        if ![b"IOHIDDevice".as_slice(), b"IOHIDDevice2".as_slice()].contains(&name.as_slice()) {
++            return Vec::new();
++        }
+     }
+     crate::hid::Device::discover()
+         .into_iter()
+@@ -399,6 +406,108 @@ fn registry_properties(device: &crate::hid::Device) -> CFTypeRef {
+     properties
+ }
+ 
++fn platform_uuid_bytes() -> [u8; 16] {
++    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
++        if let Ok(text) = std::fs::read_to_string(path) {
++            let hex: Vec<u8> = text
++                .trim()
++                .bytes()
++                .filter(|b| b.is_ascii_hexdigit())
++                .collect();
++            if hex.len() >= 32 {
++                let mut out = [0u8; 16];
++                let mut ok = true;
++                for (i, slot) in out.iter_mut().enumerate() {
++                    let pair = std::str::from_utf8(&hex[i * 2..i * 2 + 2]).ok();
++                    match pair.and_then(|s| u8::from_str_radix(s, 16).ok()) {
++                        Some(v) => *slot = v,
++                        None => {
++                            ok = false;
++                            break;
++                        }
++                    }
++                }
++                if ok {
++                    return out;
++                }
++            }
++        }
++    }
++    [
++        0x52, 0x4f, 0x53, 0x45, 0x4d, 0x41, 0x42, 0x59, 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
++        0x07,
++    ]
++}
++
++fn platform_identity() -> (String, String) {
++    let b = platform_uuid_bytes();
++    let uuid = format!(
++        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
++        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
++        b[14], b[15],
++    );
++    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
++    let mut serial = String::from("C02");
++    for &byte in &b[..9] {
++        serial.push(ALPHABET[usize::from(byte) % ALPHABET.len()] as char);
++    }
++    (uuid, serial)
++}
++
++fn platform_property(key: &[u8]) -> CFTypeRef {
++    match key {
++        b"IOPlatformUUID" => {
++            let (uuid, _) = platform_identity();
++            corefoundation::string::from_bytes(uuid.as_bytes(), false)
++        }
++        b"IOPlatformSerialNumber" => {
++            let (_, serial) = platform_identity();
++            corefoundation::string::from_bytes(serial.as_bytes(), false)
++        }
++        b"manufacturer" => collections::new_data(b"Apple Inc.\0".to_vec()),
++        b"model" => collections::new_data(b"MacBookPro16,1\0".to_vec()),
++        b"board-id" => collections::new_data(b"Mac-E1008331FDC96864\0".to_vec()),
++        _ => std::ptr::null_mut(),
++    }
++}
++
++fn platform_properties() -> CFTypeRef {
++    let entries = [
++        (b"IOPlatformUUID".as_slice(), platform_property(b"IOPlatformUUID")),
++        (
++            b"IOPlatformSerialNumber".as_slice(),
++            platform_property(b"IOPlatformSerialNumber"),
++        ),
++        (b"manufacturer".as_slice(), platform_property(b"manufacturer")),
++        (b"model".as_slice(), platform_property(b"model")),
++        (b"board-id".as_slice(), platform_property(b"board-id")),
++    ];
++    let keys: Vec<_> = entries
++        .iter()
++        .map(|(k, _)| corefoundation::string::from_bytes(k, false))
++        .collect();
++    let pairs: Vec<_> = keys
++        .iter()
++        .zip(entries)
++        .map(|(k, (_, v))| (*k, v))
++        .collect();
++    let dict = collections::new_dictionary(
++        &pairs,
++        Policy::from_key_callbacks(),
++        Policy::from_type_callbacks(),
++        false,
++    );
++    for key in keys {
++        // SAFETY: the dictionary retained each key.
++        unsafe { corefoundation::api::CFRelease(key) };
++    }
++    for (_, value) in entries {
++        // SAFETY: the dictionary retained every value.
++        unsafe { corefoundation::api::CFRelease(value) };
++    }
++    dict
++}
++
+ /// `CFTypeRef IORegistryEntryCreateCFProperty(entry, key, allocator, options)`.
+ pub unsafe extern "C" fn IORegistryEntryCreateCFProperty(
+     entry: IoObject,
+@@ -409,9 +518,13 @@ pub unsafe extern "C" fn IORegistryEntryCreateCFProperty(
+     let key = unsafe { corefoundation::string::as_string(key) }
+         .map(|s| s.utf8())
+         .unwrap_or_default();
+-    let value = crate::api::device_for_service(entry)
+-        .map(|device| property(&device, &key))
+-        .unwrap_or(std::ptr::null_mut());
++    let value = if entry == PLATFORM_EXPERT_SERVICE {
++        platform_property(&key)
++    } else {
++        crate::api::device_for_service(entry)
++            .map(|device| property(&device, &key))
++            .unwrap_or(std::ptr::null_mut())
++    };
+     crate::trace_hid(format_args!(
+         "IORegistryEntryCreateCFProperty entry={entry} key={} -> {}",
+         String::from_utf8_lossy(&key),
+@@ -443,7 +556,11 @@ pub unsafe extern "C" fn IORegistryEntryCreateCFProperties(
+     _allocator: CFTypeRef,
+     _options: u32,
+ ) -> KernReturn {
+-    let values = crate::api::device_for_service(entry).map(|device| registry_properties(&device));
++    let values = if entry == PLATFORM_EXPERT_SERVICE {
++        Some(platform_properties())
++    } else {
++        crate::api::device_for_service(entry).map(|device| registry_properties(&device))
++    };
+     crate::trace_hid(format_args!(
+         "IORegistryEntryCreateCFProperties entry={entry} -> {}",
+         values.is_some()
+@@ -728,10 +845,30 @@ pub unsafe extern "C" fn IODisplayCreateInfoDictionary(
      empty_dictionary()
  }
  
@@ -7266,7 +8658,7 @@ index 1264cf20..bc339856 100644
          "IOServiceMatching" => IOServiceMatching,
          "IORegistryEntryIDMatching" => IORegistryEntryIDMatching,
          "IOServiceGetMatchingServices" => IOServiceGetMatchingServices,
-@@ -763,6 +783,8 @@ exports::exports! {
+@@ -763,6 +900,42 @@ exports::exports! {
          "IOCreatePlugInInterfaceForService" => IOCreatePlugInInterfaceForService,
          "IODestroyPlugInInterface" => IODestroyPlugInInterface,
          "IORegisterForSystemPower" => IORegisterForSystemPower,
@@ -7275,3 +8667,37 @@ index 1264cf20..bc339856 100644
          "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
      }
  }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn platform_expert_service_exposes_deterministic_uuid_and_serial() {
++        corefoundation::bootstrap();
++        // SAFETY: constant C strings and valid CF objects owned by this test.
++        unsafe {
++            let matching = IOServiceMatching(c"IOPlatformExpertDevice".as_ptr());
++            let service = IOServiceGetMatchingService(0, matching);
++            assert_eq!(service, PLATFORM_EXPERT_SERVICE);
++
++            let uuid_key = corefoundation::string::from_bytes(b"IOPlatformUUID", false);
++            let serial_key = corefoundation::string::from_bytes(b"IOPlatformSerialNumber", false);
++            let uuid = IORegistryEntryCreateCFProperty(service, uuid_key, std::ptr::null_mut(), 0);
++            let serial =
++                IORegistryEntryCreateCFProperty(service, serial_key, std::ptr::null_mut(), 0);
++            assert!(!uuid.is_null());
++            assert!(!serial.is_null());
++            let uuid_text = corefoundation::string::as_string(uuid).expect("uuid string");
++            let serial_text = corefoundation::string::as_string(serial).expect("serial string");
++            assert_eq!(uuid_text.utf8().len(), 36);
++            assert!(serial_text.utf8().starts_with(b"C02"));
++            assert_eq!(serial_text.utf8().len(), 12);
++
++            corefoundation::api::CFRelease(uuid);
++            corefoundation::api::CFRelease(serial);
++            corefoundation::api::CFRelease(uuid_key);
++            corefoundation::api::CFRelease(serial_key);
++        }
++    }
++}
