@@ -11,13 +11,14 @@ use std::time::Duration;
 
 use gtk::{gio, glib, prelude::*};
 
-use crate::config::{Config, Paths, Theme, VERSION};
+use crate::config::{Config, Paths, VERSION};
 use crate::drafts::{self, BrokenDraft, DraftReport};
 use crate::installer::{self, InstallError, InstallOptions, InstalledApp, Progress, Source};
 use crate::logging::Log;
 use crate::oauth;
 use crate::preflight::{self, HostProbe};
 use crate::runner::{self, LaunchTarget, PrefixAction, PrefixStatus, ResolvedRunner, RunnerEnv, Session};
+use crate::shortcut;
 use crate::update::{self, UpdateStatus};
 use crate::util;
 
@@ -57,6 +58,8 @@ pub struct Controller {
     listeners: RefCell<Vec<Listener>>,
     toasts: RefCell<Option<adw::ToastOverlay>>,
     window: glib::WeakRef<adw::ApplicationWindow>,
+    theme_css: gtk::CssProvider,
+    hold_guard: RefCell<Option<gio::ApplicationHoldGuard>>,
 }
 
 impl Controller {
@@ -82,9 +85,12 @@ impl Controller {
             listeners: RefCell::new(Vec::new()),
             toasts: RefCell::new(None),
             window: glib::WeakRef::new(),
+            theme_css: gtk::CssProvider::new(),
+            hold_guard: RefCell::new(None),
         });
         this.refresh_installed();
         installer::clean_startup_leftovers(&this.paths, &this.log);
+        shortcut::refresh_if_installed(&this.paths);
         this.adopt_running_session();
         this.run_preflight();
         this
@@ -157,12 +163,24 @@ impl Controller {
     }
 
     pub fn apply_theme(&self) {
-        let scheme = match self.config().launcher.theme {
-            Theme::System => adw::ColorScheme::Default,
-            Theme::Dark => adw::ColorScheme::ForceDark,
-            Theme::Light => adw::ColorScheme::ForceLight,
-        };
-        adw::StyleManager::default().set_color_scheme(scheme);
+        super::theme::apply(self.config().launcher.theme, &self.theme_css);
+    }
+
+    pub fn capcut_shortcut_installed(&self) -> bool {
+        shortcut::is_installed(&self.paths)
+    }
+
+    pub fn set_capcut_shortcut(&self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            let path = shortcut::install(&self.paths)?;
+            self.log.info(format!("shortcut: created {}", path.display()));
+            self.toast("Added CapCut shortcut to your application menu");
+        } else {
+            shortcut::remove(&self.paths)?;
+            self.log.info("shortcut: removed CapCut application-menu entry");
+            self.toast("Removed CapCut shortcut from your application menu");
+        }
+        Ok(())
     }
 
     pub fn prefix_dir(&self) -> PathBuf {
@@ -453,16 +471,47 @@ impl Controller {
     }
 
     pub fn launch(self: &Rc<Self>) {
+        self.launch_inner(None);
+    }
+
+    /// Launches CapCut directly (`cutmary --capcut`), keeping Cutmary hidden
+    /// in the background unless CapCut is missing, fails to start, or crashes.
+    pub fn launch_direct(self: &Rc<Self>, app: &adw::Application) {
+        match self.activity() {
+            Activity::Idle => self.launch_inner(Some(app)),
+            Activity::Running => {
+                if self.window().is_some_and(|w| !w.is_visible()) && self.hold_guard.borrow().is_none() {
+                    self.hold_guard.replace(Some(app.hold()));
+                }
+            }
+            Activity::Installing(_) | Activity::Stopping => {
+                if let Some(window) = self.window() {
+                    window.present();
+                }
+            }
+        }
+    }
+
+    fn launch_inner(self: &Rc<Self>, direct_app: Option<&adw::Application>) {
         if *self.activity.borrow() != Activity::Idle {
             return;
         }
+        let present_on_failure = || {
+            if direct_app.is_some()
+                && let Some(window) = self.window()
+            {
+                window.present();
+            }
+        };
         let Some(app) = self.installed() else {
+            present_on_failure();
             self.toast("Install CapCut first");
             return;
         };
         let runner = match self.resolve_runner() {
             Ok(runner) => runner,
             Err(e) => {
+                present_on_failure();
                 self.log.info(&e);
                 self.toast_error(&e);
                 return;
@@ -477,6 +526,7 @@ impl Controller {
         ) {
             Ok(target) => target,
             Err(e) => {
+                present_on_failure();
                 self.toast(&format!("Custom environment variables: {e}"));
                 return;
             }
@@ -514,6 +564,11 @@ impl Controller {
                 let _ = std::fs::write(self.session_pid_file(), session.pid().to_string());
                 self.session.replace(Some(session));
                 self.launch_target.replace(Some(target));
+                if let Some(app) = direct_app {
+                    // Keep the headless launcher alive while CapCut runs so
+                    // AppImages stay mounted and OAuth callbacks still arrive.
+                    self.hold_guard.replace(Some(app.hold()));
+                }
                 if let Some(window) = self.window() {
                     // An AppImage must stay mounted while CapCut and its helpers
                     // run. Keep the app available for browser callbacks as well.
@@ -536,6 +591,7 @@ impl Controller {
                 );
             }
             Err(e) => {
+                present_on_failure();
                 let msg = format!("Could not start {}: {e}", runner.describe());
                 self.log.info(&msg);
                 self.toast_error(&msg);
@@ -610,7 +666,10 @@ impl Controller {
             this.launch_target.replace(None);
             let _ = std::fs::remove_file(this.session_pid_file());
             this.set_activity(Activity::Idle);
-            let Some(ended) = ended else { return };
+            let Some(ended) = ended else {
+                this.hold_guard.replace(None);
+                return;
+            };
             let unexpected = ended.unexpected(stopping);
             let exit_message = if unexpected {
                 format!("CapCut exited unexpectedly ({})", ended.summary)
@@ -626,6 +685,7 @@ impl Controller {
                     window.close();
                 }
             }
+            this.hold_guard.replace(None);
             if unexpected {
                 this.toast_error(&exit_message);
             }
@@ -713,7 +773,8 @@ impl Controller {
         let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&target)));
         launcher.launch(self.window().as_ref(), gio::Cancellable::NONE, |result| {
             if let Err(e) = result {
-                eprintln!("cutmary: could not open folder: {e}");
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "cutmary: could not open folder: {e}");
             }
         });
     }

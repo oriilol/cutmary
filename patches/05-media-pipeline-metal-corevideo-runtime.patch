@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index a239bafe..974c7b69 100644
+index a239bafe..dc2303b7 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -8,6 +8,18 @@ version = "0.1.9"
@@ -261,7 +261,15 @@ index a239bafe..974c7b69 100644
  [[package]]
  name = "pkg-config"
  version = "0.3.34"
-@@ -2523,6 +2659,12 @@ version = "5.3.0"
+@@ -2440,6 +2576,7 @@ name = "prefix"
+ version = "0.5.0"
+ dependencies = [
+  "flate2",
++ "icu_normalizer",
+  "libc",
+  "rustls-pki-types",
+  "sha2 0.11.0",
+@@ -2523,6 +2660,12 @@ version = "5.3.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
  
@@ -274,7 +282,7 @@ index a239bafe..974c7b69 100644
  [[package]]
  name = "radium"
  version = "0.7.0"
-@@ -2536,7 +2678,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -2536,7 +2679,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
  dependencies = [
   "rand_chacha",
@@ -283,7 +291,7 @@ index a239bafe..974c7b69 100644
  ]
  
  [[package]]
-@@ -2546,7 +2688,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -2546,7 +2689,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
  dependencies = [
   "ppv-lite86",
@@ -292,7 +300,7 @@ index a239bafe..974c7b69 100644
  ]
  
  [[package]]
-@@ -2558,6 +2700,12 @@ dependencies = [
+@@ -2558,6 +2701,12 @@ dependencies = [
   "getrandom 0.3.4",
  ]
  
@@ -305,7 +313,7 @@ index a239bafe..974c7b69 100644
  [[package]]
  name = "rayon"
  version = "1.12.0"
-@@ -2666,6 +2814,7 @@ dependencies = [
+@@ -2666,6 +2815,7 @@ dependencies = [
  name = "rosemary"
  version = "0.5.0"
  dependencies = [
@@ -313,7 +321,7 @@ index a239bafe..974c7b69 100644
   "appkit",
   "applicationservices",
   "audiotoolbox",
-@@ -2709,6 +2858,27 @@ dependencies = [
+@@ -2709,6 +2859,27 @@ dependencies = [
   "webkit",
  ]
  
@@ -341,7 +349,7 @@ index a239bafe..974c7b69 100644
  [[package]]
  name = "rspirv"
  version = "0.13.0+sdk-1.4.341.0"
-@@ -2870,6 +3040,8 @@ dependencies = [
+@@ -2870,6 +3041,8 @@ dependencies = [
   "machish",
   "objc",
   "prefix",
@@ -350,7 +358,7 @@ index a239bafe..974c7b69 100644
   "rustls-pki-types",
   "rustls-webpki",
   "webpki-roots",
-@@ -2919,6 +3091,16 @@ dependencies = [
+@@ -2919,6 +3092,16 @@ dependencies = [
   "serde_core",
  ]
  
@@ -367,7 +375,7 @@ index a239bafe..974c7b69 100644
  [[package]]
  name = "server"
  version = "0.5.0"
-@@ -2966,6 +3148,16 @@ version = "2.0.1"
+@@ -2966,6 +3149,16 @@ version = "2.0.1"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
  
@@ -384,7 +392,7 @@ index a239bafe..974c7b69 100644
  [[package]]
  name = "simd-adler32"
  version = "0.3.10"
-@@ -3037,6 +3229,16 @@ dependencies = [
+@@ -3037,6 +3230,16 @@ dependencies = [
   "bitflags 2.13.1",
  ]
  
@@ -401,7 +409,7 @@ index a239bafe..974c7b69 100644
  [[package]]
  name = "stable_deref_trait"
  version = "1.2.1"
-@@ -3524,9 +3726,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+@@ -3524,9 +3727,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
  name = "videotoolbox"
  version = "0.5.0"
  dependencies = [

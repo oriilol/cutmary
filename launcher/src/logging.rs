@@ -60,7 +60,9 @@ impl Log {
     /// Writes a timestamped launcher message.
     pub fn info(&self, message: impl AsRef<str>) {
         let line = format!("[{}] cutmary: {}", timestamp(), message.as_ref());
-        eprintln!("{line}");
+        // Ignore broken-pipe / closed-stderr errors (e.g. when launched via
+        // Gear Lever or another wrapper that closes stderr after spawning).
+        let _ = writeln!(std::io::stderr(), "{line}");
         self.raw(&line);
     }
 

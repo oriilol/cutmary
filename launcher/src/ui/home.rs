@@ -146,7 +146,12 @@ pub fn build(ctl: &Rc<Controller>) -> gtk::Widget {
         }
     });
 
-    gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&column).build().upcast()
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .css_classes(["cutmary-home"])
+        .child(&column)
+        .build()
+        .upcast()
 }
 
 fn choose_local_dmg(ctl: &Rc<Controller>) {

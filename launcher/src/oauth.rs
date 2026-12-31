@@ -12,10 +12,23 @@ const MIME_TYPE: &str = "x-scheme-handler/capcut";
 const DESKTOP_ID: &str = concat!("org.cutmary.Cutmary", ".desktop");
 const LOCAL_DESKTOP_ID: &str = concat!("org.cutmary.Cutmary", ".OpenCapCut.desktop");
 
-/// Keep the URI's original query and fragment spelling for CapCut.
-pub fn callback_arg(args: &[OsString]) -> Result<Option<&str>, &'static str> {
+/// What a `cutmary` invocation asked the launcher to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchAction<'a> {
+    /// Open the launcher window normally.
+    ShowLauncher,
+    /// Launch CapCut directly without showing the launcher window unless it
+    /// is not installed, fails to start, or exits unexpectedly.
+    LaunchCapCut,
+    /// Forward a `capcut://` browser callback URI to the running session.
+    OpenCallback(&'a str),
+}
+
+/// Parses CLI arguments after argv[0], keeping any OAuth URI byte-for-byte.
+pub fn parse_args(args: &[OsString]) -> Result<LaunchAction<'_>, &'static str> {
     match args {
-        [] => Ok(None),
+        [] => Ok(LaunchAction::ShowLauncher),
+        [arg] if arg == "--capcut" || arg == "--launch" => Ok(LaunchAction::LaunchCapCut),
         [arg] => arg
             .to_str()
             .filter(|uri| {
@@ -25,9 +38,9 @@ pub fn callback_arg(args: &[OsString]) -> Result<Option<&str>, &'static str> {
                         && !rest.chars().any(|c| c.is_control() || c.is_whitespace())
                 })
             })
-            .map(Some)
-            .ok_or("Expected a capcut:// URL"),
-        _ => Err("Usage: cutmary [capcut://URL]"),
+            .map(LaunchAction::OpenCallback)
+            .ok_or("Usage: cutmary [--capcut | capcut://URL]"),
+        _ => Err("Usage: cutmary [--capcut | capcut://URL]"),
     }
 }
 
@@ -111,16 +124,19 @@ mod tests {
     #[test]
     fn callback_keeps_oauth_query_and_fragment_byte_for_byte() {
         let uri = "CaPCut://oauth/return?value=A%2fb+%26&state=one#two";
-        assert_eq!(callback_arg(&[uri.into()]), Ok(Some(uri)));
-        assert_eq!(callback_arg(&[]), Ok(None));
+        assert_eq!(parse_args(&[uri.into()]), Ok(LaunchAction::OpenCallback(uri)));
+        assert_eq!(parse_args(&[]), Ok(LaunchAction::ShowLauncher));
+        assert_eq!(parse_args(&["--capcut".into()]), Ok(LaunchAction::LaunchCapCut));
+        assert_eq!(parse_args(&["--launch".into()]), Ok(LaunchAction::LaunchCapCut));
     }
 
     #[test]
     fn callback_rejects_other_schemes_control_characters_and_extra_arguments() {
         for uri in ["https://example.org", "capcut://", "capcut://a\nb", "capcut://a b", "--new-instance"] {
-            assert!(callback_arg(&[uri.into()]).is_err());
+            assert!(parse_args(&[uri.into()]).is_err());
         }
-        assert!(callback_arg(&["capcut://a".into(), "capcut://b".into()]).is_err());
+        assert!(parse_args(&["capcut://a".into(), "capcut://b".into()]).is_err());
+        assert!(parse_args(&["--capcut".into(), "extra".into()]).is_err());
     }
 
     #[test]

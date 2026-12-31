@@ -25,3 +25,74 @@
   font-size: 9.5pt;
   padding: 12px;
 }
+
+/* Quadra-inspired visual theme gallery in Settings -> Appearance. */
+.cutmary-theme-gallery {
+  padding: 12px;
+}
+
+.cutmary-theme-card {
+  padding: 8px;
+  border-radius: 12px;
+  background-color: alpha(currentColor, 0.04);
+  border: 2px solid transparent;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.cutmary-theme-card:hover {
+  background-color: alpha(currentColor, 0.08);
+}
+
+.cutmary-theme-card.active {
+  border-color: @accent_bg_color;
+  background-color: alpha(@accent_bg_color, 0.12);
+}
+
+.cutmary-theme-preview {
+  min-width: 118px;
+  min-height: 68px;
+  border-radius: 8px;
+  border: 1px solid alpha(white, 0.12);
+  overflow: hidden;
+}
+
+.cutmary-theme-bar {
+  min-height: 15px;
+  padding: 0 6px;
+}
+
+.cutmary-theme-dot {
+  min-width: 5px;
+  min-height: 5px;
+  border-radius: 999px;
+  background-color: alpha(white, 0.35);
+}
+
+.cutmary-theme-body {
+  padding: 7px 8px;
+}
+
+.cutmary-theme-card-line {
+  min-height: 12px;
+  border-radius: 4px;
+}
+
+.cutmary-theme-pill {
+  min-width: 38px;
+  min-height: 10px;
+  border-radius: 999px;
+}
+
+.cutmary-theme-name {
+  font-weight: 700;
+  font-size: 9.5pt;
+}
+
+.cutmary-theme-tagline {
+  font-size: 8pt;
+  opacity: 0.72;
+}
+
+.cutmary-theme-check {
+  color: @accent_color;
+}

@@ -470,3 +470,20 @@ Completados y verificados en vivo por Clio sobre CachyOS x86_64 (KDE Plasma Wayl
   - Los 5 parches (`repo/patches/01..05`) se regeneraron sin solapamientos sobre `411f2844cbd44754f727c2ebd22d7a168a506097` y se verificaron idénticos byte a byte con `git apply --check` + `diff -rq` en `verify-clean/` (eliminado después).
   - Versión actualizada a `0.3.0` en `launcher/Cargo.toml`, `Cargo.lock`, `packaging/aur/PKGBUILD`, `packaging/flatpak/org.cutmary.Cutmary.yml`, `packaging/org.cutmary.Cutmary.metainfo.xml`, `README.md` y `launcher/README.md`.
   - Artefactos construidos y publicados en GitHub Releases (`v0.3.0`): `Cutmary-0.3.0-x86_64.AppImage`, `Cutmary-0.3.0-x86_64.flatpak` y paquete Arch `cutmary-git-0.3.0...pkg.tar.zst` con sus `.sha256`.
+
+## Release v0.4.0 (31-dic-2026)
+
+- **Galería visual de temas en el launcher (`launcher/src/ui/theme.rs`, `ui/settings.rs`, `assets/style.css`, `config.rs`)**:
+  - Nueva sección **Appearance** en Settings con tarjetas de vista previa en vivo (`gtk::FlowBox`) inspiradas en Quadra: **System**, **Dark**, **Light**, **CapCut** (obsidiana de estudio + cian eléctrico), **Aurora**, **Midnight**, **Wave**, **Sakura**, **Forest** y **High Contrast**.
+- **Lanzamiento directo (`--capcut`) y acceso directo "CapCut" en el menú de aplicaciones (`launcher/src/shortcut.rs`, `oauth.rs`, `main.rs`, `ui/controller.rs`, `packaging/org.cutmary.Cutmary.desktop`)**:
+  - Nuevo interruptor **CapCut App Menu Shortcut** en Settings (más acción de clic derecho *Launch CapCut Directly*) que crea `org.cutmary.Cutmary.CapCut.desktop` (igual que Quadra con Roblox).
+  - Arranca CapCut sin mostrar la ventana de Cutmary (manteniendo un `gio::ApplicationHoldGuard` oculto para conservar la AppImage montada y atender callbacks `capcut://`), cierra Cutmary en silencio al salir normal y **abre automáticamente la ventana de Cutmary con *Show Logs*** si CapCut crashea o falla al arrancar.
+- **Fix de espacio en disco y descargas de la nube en Rosemary (`crates/darwin/src/stat.rs`, `divergent.rs`)**:
+  - Implementados `statvfs` y `fstatvfs` de Darwin (`struct statvfs` de 64 bytes con contadores `u32`, traducción de prefijo, plegado de mayúsculas/Unicode y escalado de `f_frsize` para volúmenes >16 TiB) y bloqueado el passthrough directo al host en `divergent.rs`. Resuelve los falsos avisos de poco espacio en `libbase.dylib` / CEF (que recibían `ENOENT` sobre rutas `/Users/...` sin traducir) y desbloquea la descarga de proyectos desde la nube. Tests `darwin::stat` y `divergent`: 5/5 OK.
+- **Fix de nombres de archivo con tildes y eñes (Unicode NFD ↔ NFC) (`crates/prefix/src/ns/case.rs`, `crates/prefix/Cargo.toml`)**:
+  - Plegado NFC mediante `icu_normalizer` en la búsqueda de rutas de Rosemary (manteniendo la ruta rápida ASCII sin asignaciones para cachés `AllLowercase`). Resuelve el error *"Couldn't link"* en CapCut/Qt al abrir o enlazar medios con caracteres acentuados (`áéíóúñ`, etc.). Tests `prefix`: 104/104 + 3/3 OK. Verificado en vivo por Clio con el proyecto `0729`.
+- **Fix de crash `Broken pipe` desde Gear Lever (`launcher/src/{logging.rs,main.rs,ui/controller.rs}`)**:
+  - Sustituidos los `eprintln!` por `let _ = writeln!(std::io::stderr(), ...)` para evitar panics `os error 32` (`SIGABRT`) cuando el lanzador padre cierra `stderr`. Tests del launcher: 72/72 OK.
+- **Parches y empaquetado v0.4.0**:
+  - Parches `01` y `05` regenerados y verificados idénticos byte a byte en `verify-clean/` (eliminado después).
+  - Artefactos construidos y publicados en GitHub Releases (`v0.4.0`): `Cutmary-0.4.0-x86_64.AppImage`, `Cutmary-0.4.0-x86_64.flatpak` y paquete Arch `cutmary-git-0.4.0...pkg.tar.zst` con sus `.sha256`.

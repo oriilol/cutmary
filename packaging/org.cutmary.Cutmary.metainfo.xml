@@ -57,6 +57,11 @@
     <content_attribute id="social-info">mild</content_attribute>
   </content_rating>
   <releases>
+    <release version="0.4.0" date="2026-12-31">
+      <description>
+        <p>Visual launcher theme gallery in Settings -> Appearance with 10 presets including a dedicated CapCut studio-cyan theme, Aurora, Midnight, Wave, Sakura, Forest, and High Contrast; standalone CapCut direct-launch mode (--capcut) with an application-menu shortcut toggle that launches CapCut directly and only opens Cutmary on crash or setup error; Darwin statvfs/fstatvfs implementation in Rosemary fixing false low-disk-space warnings and unblocking CapCut cloud project downloads; Unicode NFC/NFD path folding in Rosemary fixing missing/unlikable media files with accented characters; and safe stderr logging preventing broken-pipe aborts when launched from wrappers such as Gear Lever.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-31">
       <description>
         <p>Hardware-accelerated H.264 decoding (NVDEC / VA-API with automatic software fallback), fixed 2K60 H.264 NVENC export with fused AVX2 BT.709 conversion (~115-120 fps, eliminating green/corrupt software HEVC exports via AVAssetWriter and MetalPerformanceShaders), major playback fluidity overhaul fixing multi-threaded offscreen OpenGL context handoff stalls and adding CoreVideo Metal texture pool reuse, 24 new Accelerate/vDSP/vForce/vImage audio and imaging symbols plus Darwin fenv fixes for speed/pitch audio effects, and automatic cleanup of orphan DMG downloads in the launcher.</p>

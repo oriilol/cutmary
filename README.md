@@ -10,7 +10,7 @@ The x86_64 AppImage and Flatpak package Cutmary, patched Rosemary and 7-Zip. Cut
 
 ### Try the AppImage
 
-Keep the file at a stable path, make it executable and open it. The host needs GTK 4.12+, Libadwaita 1.5+, `xdg-utils`, SDL3, turbojpeg, WebP, Vulkan with a GPU driver, libcurl, zlib, and `ffmpeg` (for H.264 video export and hardware decoding, with NVENC/NVDEC or VA-API acceleration when supported). Where FUSE is unavailable, start with `APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.3.0-x86_64.AppImage`.
+Keep the file at a stable path, make it executable and open it. The host needs GTK 4.12+, Libadwaita 1.5+, `xdg-utils`, SDL3, turbojpeg, WebP, Vulkan with a GPU driver, libcurl, zlib, and `ffmpeg` (for H.264 video export and hardware decoding, with NVENC/NVDEC or VA-API acceleration when supported). Where FUSE is unavailable, start with `APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.4.0-x86_64.AppImage`.
 
 1. Leave **Runner** set to **Auto-detected** in Settings to use the packaged runtime.
 2. From **Home**, choose **Install CapCut** to download the official DMG, or **Use local .dmg…** to select your own. Tested with CapCut 9.8.0.4799 and 9.9.0.4841. The online installer follows the current download.
@@ -19,7 +19,7 @@ Keep the file at a stable path, make it executable and open it. The host needs G
 
 ### Try the Flatpak or Arch package
 
-Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.3.0-x86_64.flatpak`. It uses the GNOME 50 runtime. Cutmary starts the included Rosemary on the host, which provides glibc 2.39 or newer and the graphics and media libraries. Browser sign-in uses `xdg-mime` from the host's `xdg-utils` package.
+Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.4.0-x86_64.flatpak`. It uses the GNOME 50 runtime. Cutmary starts the included Rosemary on the host, which provides glibc 2.39 or newer and the graphics and media libraries. Browser sign-in uses `xdg-mime` from the host's `xdg-utils` package.
 
 Install the Arch package with `sudo pacman -U ./cutmary-git-*.pkg.tar.zst`. Select the patched Rosemary executable in **Settings → Runtime (Rosemary)** or put it on PATH.
 
@@ -64,6 +64,14 @@ Use `./scripts/check-export.py` to decode and validate an exported MP4/MOV file 
 ```sh
 ./scripts/check-export.py "/path/to/export.mp4"
 ```
+
+## What's new in 0.4.0
+
+- **Visual Theme Gallery & CapCut Theme (`Settings → Appearance`)**: Replaced the plain theme dropdown with a live-preview theme card gallery featuring **CapCut** (deep studio obsidian + electric cyan), **Aurora**, **Midnight**, **Wave**, **Sakura**, **Forest**, **High Contrast**, plus standard **System**, **Dark**, and **Light** presets.
+- **Direct CapCut Launch & App Menu Shortcut (`cutmary --capcut`)**: Added a **CapCut App Menu Shortcut** switch in Settings (plus a right-click *Launch CapCut Directly* desktop action) that starts CapCut directly without showing the Cutmary window. Cutmary stays quietly in the background to keep AppImages mounted and handle `capcut://` browser sign-in links, exits cleanly when CapCut closes normally, and automatically opens the Cutmary window with crash details and *Show Logs* if CapCut fails to start or crashes.
+- **Cloud Downloads & Disk-Space Fix (`darwin::stat::statvfs` / `fstatvfs`)**: Implemented Darwin's 64-byte `struct statvfs` ABI with prefix path translation and >16 TiB block-size scaling in Rosemary (and blocked direct host passthrough in `divergent.rs`), fixing false "low disk space" warnings in CapCut (`libbase.dylib` / CEF) and unblocking cloud project downloads.
+- **Accented / Non-ASCII Filename Support (Unicode NFD ↔ NFC)**: Extended Rosemary's path lookup fallback (`crates/prefix/src/ns/case.rs`) with `icu_normalizer` NFC folding so macOS/Qt NFD-encoded paths match Linux NFC filenames seamlessly (fixing missing media and *"Couldn't link"* errors on files containing `áéíóúñ` and other accented/international characters).
+- **Gear Lever / Closed-Pipe Crash Fix**: Replaced panicking `eprintln!` calls in the launcher with fallible `stderr` writes so closing the parent wrapper (such as Gear Lever) never aborts Cutmary with `Broken pipe (os error 32)`.
 
 ## What's new in 0.3.0
 

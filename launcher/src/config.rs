@@ -105,15 +105,40 @@ pub enum Theme {
     #[default]
     Dark,
     Light,
+    Capcut,
+    Aurora,
+    Midnight,
+    Wave,
+    Sakura,
+    Forest,
+    HighContrast,
 }
 
 impl Choice for Theme {
-    const ALL: &'static [Self] = &[Self::System, Self::Dark, Self::Light];
+    const ALL: &'static [Self] = &[
+        Self::System,
+        Self::Dark,
+        Self::Light,
+        Self::Capcut,
+        Self::Aurora,
+        Self::Midnight,
+        Self::Wave,
+        Self::Sakura,
+        Self::Forest,
+        Self::HighContrast,
+    ];
     fn label(self) -> &'static str {
         match self {
             Self::System => "System",
             Self::Dark => "Dark",
             Self::Light => "Light",
+            Self::Capcut => "CapCut",
+            Self::Aurora => "Aurora",
+            Self::Midnight => "Midnight",
+            Self::Wave => "Wave",
+            Self::Sakura => "Sakura",
+            Self::Forest => "Forest",
+            Self::HighContrast => "High Contrast",
         }
     }
 }

@@ -932,6 +932,19 @@ index a117644e..e73648cb 100644
                      break;
                  }
              }
+diff --git a/crates/darwin/src/divergent.rs b/crates/darwin/src/divergent.rs
+index a4d9269e..2f59fa47 100644
+--- a/crates/darwin/src/divergent.rs
++++ b/crates/darwin/src/divergent.rs
+@@ -40,6 +40,8 @@ pub const NAMES: &[(&str, &str)] = &[
+     ("fstatat", STAT),
+     ("statfs", STAT),
+     ("fstatfs", STAT),
++    ("statvfs", STAT),
++    ("fstatvfs", STAT),
+     ("getfsstat", STAT),
+     // `struct dirent`: Darwin has a `d_namlen` glibc has not, so `d_type` and
+     // the name are two bytes later. `crate::dirent` answers all but the last;
 diff --git a/crates/darwin/src/fenv.rs b/crates/darwin/src/fenv.rs
 index aa94273f..02d40b26 100644
 --- a/crates/darwin/src/fenv.rs
@@ -4499,6 +4512,179 @@ index 728b580a..86079821 100644
 +        assert_eq!(r11_out, 0x0123_4567_89ab_cdef);
 +    }
 +}
+diff --git a/crates/darwin/src/stat.rs b/crates/darwin/src/stat.rs
+index 9c604b73..888ad519 100644
+--- a/crates/darwin/src/stat.rs
++++ b/crates/darwin/src/stat.rs
+@@ -1248,6 +1248,108 @@ pub unsafe extern "C" fn fstatfs(fd: c_int, out: *mut Statfs) -> c_int {
+     result
+ }
+ 
++/// Darwin's `struct statvfs` (`<sys/statvfs.h>`): 64 bytes on LP64, where
++/// `fsblkcnt_t` and `fsfilcnt_t` are 32-bit unsigned integers (`unsigned int`),
++/// unlike glibc's 112-byte layout with 64-bit counters.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct Statvfs {
++    pub bsize: u64,
++    pub frsize: u64,
++    pub blocks: u32,
++    pub bfree: u32,
++    pub bavail: u32,
++    pub files: u32,
++    pub ffree: u32,
++    pub favail: u32,
++    pub fsid: u64,
++    pub flag: u64,
++    pub namemax: u64,
++}
++
++unsafe fn fill_statvfs(host: &libc::statvfs, out: *mut Statvfs) {
++    if out.is_null() {
++        return;
++    }
++    let mut frsize = match host.f_frsize as u64 {
++        0 => host.f_bsize as u64,
++        n => n,
++    };
++    let mut blocks = host.f_blocks as u64;
++    let mut bfree = host.f_bfree as u64;
++    let mut bavail = host.f_bavail as u64;
++    // Darwin's 32-bit `fsblkcnt_t` holds up to 16 TiB at 4 KiB blocks. Scale
++    // `f_frsize` up by powers of two if a huge volume exceeds u32::MAX blocks
++    // so `f_bavail * f_frsize` and `f_blocks * f_frsize` remain accurate.
++    while (blocks > u32::MAX as u64 || bfree > u32::MAX as u64 || bavail > u32::MAX as u64)
++        && frsize <= u64::MAX / 2
++    {
++        frsize *= 2;
++        blocks >>= 1;
++        bfree >>= 1;
++        bavail >>= 1;
++    }
++    let mut flag = 0u64;
++    if host.f_flag & libc::ST_RDONLY != 0 {
++        flag |= 0x1; // Darwin ST_RDONLY
++    }
++    if host.f_flag & libc::ST_NOSUID != 0 {
++        flag |= 0x2; // Darwin ST_NOSUID
++    }
++    let value = Statvfs {
++        bsize: host.f_bsize as u64,
++        frsize,
++        blocks: blocks.min(u32::MAX as u64) as u32,
++        bfree: bfree.min(u32::MAX as u64) as u32,
++        bavail: bavail.min(u32::MAX as u64) as u32,
++        files: (host.f_files as u64).min(u32::MAX as u64) as u32,
++        ffree: (host.f_ffree as u64).min(u32::MAX as u64) as u32,
++        favail: (host.f_favail as u64).min(u32::MAX as u64) as u32,
++        fsid: host.f_fsid as u64,
++        flag,
++        namemax: host.f_namemax as u64,
++    };
++    // SAFETY: caller guarantees `out` is a writable Darwin `struct statvfs`.
++    unsafe { out.write(value) };
++}
++
++/// `int statvfs(const char *, struct statvfs *)`
++///
++/// Translates the guest path through the prefix namespace (with case and
++/// Unicode folding on `ENOENT`) and converts the host `statvfs` layout into
++/// Darwin's 64-byte `struct statvfs`.
++///
++/// # Safety
++///
++/// `path` is NUL-terminated and `out` is null or a writable Darwin
++/// `struct statvfs`.
++pub unsafe extern "C" fn statvfs(path: *const c_char, out: *mut Statvfs) -> c_int {
++    with_fallback(path, |path| {
++        let mut host: libc::statvfs = unsafe { std::mem::zeroed() };
++        // SAFETY: `path` is NUL-terminated and `host` has the host's own layout.
++        let result = unsafe { libc::statvfs(path, &mut host) };
++        if result == 0 {
++            unsafe { fill_statvfs(&host, out) };
++        }
++        (result, result == 0)
++    })
++}
++
++/// `int fstatvfs(int, struct statvfs *)`
++///
++/// # Safety
++///
++/// `out` is null or a writable Darwin `struct statvfs`.
++pub unsafe extern "C" fn fstatvfs(fd: c_int, out: *mut Statvfs) -> c_int {
++    let mut host: libc::statvfs = unsafe { std::mem::zeroed() };
++    // SAFETY: `host` has the host's own layout.
++    let result = unsafe { libc::fstatvfs(fd, &mut host) };
++    if result == 0 {
++        unsafe { fill_statvfs(&host, out) };
++    }
++    result
++}
++
+ /// `int getmntinfo(struct statfs **, int)`.
+ ///
+ /// The prefix is one host filesystem view for now. Keep the result in static
+@@ -1344,6 +1446,8 @@ exports::exports! {
+         "fstatat" | "fstatat$INODE64" => fstatat,
+         "statfs" | "statfs$INODE64" | "statfs64" => statfs,
+         "fstatfs" | "fstatfs$INODE64" | "fstatfs64" => fstatfs,
++        "statvfs" => statvfs,
++        "fstatvfs" => fstatvfs,
+         "getmntinfo" | "getmntinfo$INODE64" => getmntinfo,
+         "getfsstat" | "getfsstat$INODE64" => getfsstat,
+         "devname" => devname,
+@@ -1718,4 +1822,50 @@ mod tests {
+             previous as u32
+         }
+     }
++
++    #[test]
++    fn darwin_statvfs_matches_macos_lp64_layout_and_reports_host_space() {
++        assert_eq!(size_of::<Statvfs>(), 64);
++        assert_eq!(std::mem::offset_of!(Statvfs, frsize), 8);
++        assert_eq!(std::mem::offset_of!(Statvfs, blocks), 16);
++        assert_eq!(std::mem::offset_of!(Statvfs, bavail), 24);
++        assert_eq!(std::mem::offset_of!(Statvfs, fsid), 40);
++        assert_eq!(std::mem::offset_of!(Statvfs, flag), 48);
++        assert_eq!(std::mem::offset_of!(Statvfs, namemax), 56);
++
++        let mut darwin: Statvfs = unsafe { std::mem::zeroed() };
++        assert_eq!(unsafe { statvfs(c"/".as_ptr(), &mut darwin) }, 0);
++        let mut host: libc::statvfs = unsafe { std::mem::zeroed() };
++        assert_eq!(unsafe { libc::statvfs(c"/".as_ptr(), &mut host) }, 0);
++
++        let host_unit = if host.f_frsize != 0 {
++            host.f_frsize as u64
++        } else {
++            host.f_bsize as u64
++        };
++        let darwin_free = u64::from(darwin.bavail) * darwin.frsize;
++        let host_free = (host.f_bavail as u64) * host_unit;
++        assert!(darwin_free > 0);
++        // Allow small drift between back-to-back calls on a live root fs.
++        let diff = darwin_free.abs_diff(host_free);
++        assert!(diff < 64 * 1024 * 1024, "darwin={darwin_free} host={host_free}");
++    }
++
++    #[test]
++    fn darwin_statvfs_scales_huge_volumes_without_u32_overflow() {
++        let mut host: libc::statvfs = unsafe { std::mem::zeroed() };
++        host.f_bsize = 4096;
++        host.f_frsize = 4096;
++        // 32 TiB volume (8 billion 4 KiB blocks > u32::MAX).
++        host.f_blocks = 8_000_000_000u64 as _;
++        host.f_bfree = 4_000_000_000u64 as _;
++        host.f_bavail = 4_000_000_000u64 as _;
++
++        let mut out: Statvfs = unsafe { std::mem::zeroed() };
++        unsafe { fill_statvfs(&host, &mut out) };
++        assert_eq!(out.frsize, 8192);
++        assert_eq!(out.blocks, 4_000_000_000);
++        assert_eq!(out.bavail, 2_000_000_000);
++        assert_eq!(u64::from(out.bavail) * out.frsize, 4_000_000_000u64 * 4096);
++    }
+ }
 diff --git a/crates/darwin/src/stdio/open.rs b/crates/darwin/src/stdio/open.rs
 index 018870a8..47d1024e 100644
 --- a/crates/darwin/src/stdio/open.rs
@@ -4748,11 +4934,23 @@ index 6d943471..7841da7d 100644
      Key {
          name: "kern.hostname",
          mib: &[CTL_KERN, KERN_HOSTNAME],
+diff --git a/crates/prefix/Cargo.toml b/crates/prefix/Cargo.toml
+index 9f4525d3..84e64db9 100644
+--- a/crates/prefix/Cargo.toml
++++ b/crates/prefix/Cargo.toml
+@@ -7,6 +7,7 @@ license.workspace = true
+ 
+ [dependencies]
+ flate2 = "1"
++icu_normalizer.workspace = true
+ libc.workspace = true
+ rustls-pki-types.workspace = true
+ sha2.workspace = true
 diff --git a/crates/prefix/src/ns/case.rs b/crates/prefix/src/ns/case.rs
-index 44b89adb..9e622282 100644
+index 44b89adb..82a6fe44 100644
 --- a/crates/prefix/src/ns/case.rs
 +++ b/crates/prefix/src/ns/case.rs
-@@ -1,6 +1,133 @@
+@@ -1,6 +1,147 @@
 +use std::collections::HashMap;
  use std::ffi::{CStr, CString};
  use std::os::unix::ffi::OsStringExt;
@@ -4804,13 +5002,14 @@ index 44b89adb..9e622282 100644
 +}
 +
 +enum DirEntries {
-+    /// Every entry in the directory is valid UTF-8 and contains no ASCII
-+    /// uppercase byte (`A-Z`). An all-lowercase query that already failed exact
-+    /// lookup cannot match any entry; an uppercase query can only match its
-+    /// single lowercased spelling.
++    /// Every entry in the directory is pure ASCII and contains no ASCII
++    /// uppercase byte (`A-Z`). An all-lowercase ASCII query or any non-ASCII
++    /// query cannot match; an ASCII query with uppercase letters can only
++    /// match its single lowercased spelling.
 +    AllLowercase,
-+    /// At least one entry contains an ASCII uppercase byte; map lowercased
-+    /// entry name -> sole spelling or ambiguity marker.
++    /// At least one entry contains an ASCII uppercase byte or non-ASCII
++    /// characters; map case- and NFC-folded entry name -> sole spelling or
++    /// ambiguity marker.
 +    Mixed(HashMap<String, CaseMatch>),
 +    /// An entry was unreadable or non-UTF-8; preserve strict `sole_match`
 +    /// semantics by returning `None`.
@@ -4818,6 +5017,19 @@ index 44b89adb..9e622282 100644
 +    /// Mixed-case directory exceeded `MAX_MIXED_ENTRIES`; fall back to direct
 +    /// scan without retaining a huge map.
 +    TooLarge,
++}
++
++/// Canonical comparison key for a Darwin filename: ASCII-fast lowercase when
++/// pure ASCII, or NFC-normalized lowercase when non-ASCII so macOS NFD paths
++/// (such as Qt's `QFile::encodeName`) match Linux NFC filenames on disk.
++fn fold_name(name: &str) -> String {
++    if name.is_ascii() {
++        name.to_ascii_lowercase()
++    } else {
++        icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
++            .normalize(name)
++            .to_lowercase()
++    }
 +}
 +
 +struct CachedDir {
@@ -4887,7 +5099,7 @@ index 44b89adb..9e622282 100644
  
  /// `path`, spelled the way the filesystem spells it, or `None` if no
  /// case-insensitive reading of it exists either.
-@@ -25,12 +152,24 @@ pub(crate) fn insensitive(path: &CStr) -> Option<CString> {
+@@ -25,12 +166,24 @@ pub(crate) fn insensitive(path: &CStr) -> Option<CString> {
      if wanted.symlink_metadata().is_ok() {
          return None;
      }
@@ -4913,14 +5125,14 @@ index 44b89adb..9e622282 100644
          match part {
              Component::RootDir => continue,
              Component::CurDir => continue,
-@@ -76,11 +215,122 @@ pub(crate) fn insensitive_at(dirfd: libc::c_int, path: &CStr) -> Option<CString>
+@@ -76,15 +229,127 @@ pub(crate) fn insensitive_at(dirfd: libc::c_int, path: &CStr) -> Option<CString>
  /// a directory this cannot speak for, and picking either would be a coin toss
  /// the caller has no way to notice.
  fn sole_match(directory: &Path, name: &str) -> Option<PathBuf> {
 -    let mut found = None;
-+    // Only ASCII letters can differ under `eq_ignore_ascii_case`. Since exact
-+    // lookup already failed, a name with no ASCII letters has no case variant.
-+    if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
++    // Only ASCII letters or non-ASCII characters (Unicode case / NFC-vs-NFD
++    // normalization) can differ after an exact lookup failed.
++    if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_alphabetic()) {
 +        return None;
 +    }
 +    let meta = std::fs::metadata(directory).ok()?;
@@ -4966,7 +5178,7 @@ index 44b89adb..9e622282 100644
 +    match entries {
 +        DirEntries::Incomplete => None,
 +        DirEntries::AllLowercase => {
-+            if !name.bytes().any(|b| b.is_ascii_uppercase()) {
++            if !name.is_ascii() || !name.bytes().any(|b| b.is_ascii_uppercase()) {
 +                return None;
 +            }
 +            let lower = name.to_ascii_lowercase();
@@ -4974,7 +5186,7 @@ index 44b89adb..9e622282 100644
 +            candidate.symlink_metadata().is_ok().then_some(candidate)
 +        }
 +        DirEntries::Mixed(map) => {
-+            let folded = name.to_ascii_lowercase();
++            let folded = fold_name(name);
 +            match map.get(&folded) {
 +                Some(CaseMatch::One(actual)) => Some(directory.join(actual)),
 +                _ => None,
@@ -4985,7 +5197,7 @@ index 44b89adb..9e622282 100644
 +}
 +
 +fn scan_directory(directory: &Path) -> Option<DirEntries> {
-+    let mut has_uppercase = false;
++    let mut needs_map = false;
      for entry in std::fs::read_dir(directory).ok()? {
          // An incomplete enumeration cannot prove that a match is unique. In
          // particular, silently skipping an unreadable entry could make one of
@@ -4997,12 +5209,12 @@ index 44b89adb..9e622282 100644
 +        let Some(candidate) = candidate.to_str() else {
 +            return Some(DirEntries::Incomplete);
 +        };
-+        if candidate.bytes().any(|b| b.is_ascii_uppercase()) {
-+            has_uppercase = true;
++        if !candidate.is_ascii() || candidate.bytes().any(|b| b.is_ascii_uppercase()) {
++            needs_map = true;
 +            break;
 +        }
 +    }
-+    if !has_uppercase {
++    if !needs_map {
 +        return Some(DirEntries::AllLowercase);
 +    }
 +
@@ -5020,7 +5232,7 @@ index 44b89adb..9e622282 100644
 +        if count > MAX_MIXED_ENTRIES {
 +            return Some(DirEntries::TooLarge);
 +        }
-+        let folded = candidate.to_ascii_lowercase();
++        let folded = fold_name(candidate);
 +        match map.get_mut(&folded) {
 +            Some(slot) => *slot = CaseMatch::Ambiguous,
 +            None => {
@@ -5032,12 +5244,18 @@ index 44b89adb..9e622282 100644
 +}
 +
 +fn scan_sole_match_uncached(directory: &Path, name: &str) -> Option<PathBuf> {
++    let target = fold_name(name);
 +    let mut found = None;
 +    for entry in std::fs::read_dir(directory).ok()? {
          let entry = entry.ok()?;
          let candidate = entry.file_name();
          let candidate = candidate.to_str()?;
-@@ -232,4 +482,59 @@ mod tests {
+-        if !candidate.eq_ignore_ascii_case(name) {
++        if fold_name(candidate) != target {
+             continue;
+         }
+         if found.is_some() {
+@@ -232,4 +497,93 @@ mod tests {
          let root = std::env::temp_dir().join(format!("rosemary-path-deep-{}", std::process::id()));
          std::fs::remove_dir_all(root).expect("the fixture is removed");
      }
@@ -5095,5 +5313,39 @@ index 44b89adb..9e622282 100644
 +            insensitive(&q_mixed).unwrap().to_str().unwrap(),
 +            contents.join("Game.ios").to_str().unwrap()
 +        );
++    }
++
++    #[test]
++    fn nfd_paths_match_nfc_files_and_vice_versa() {
++        let at = std::env::temp_dir().join(format!("rosemary-path-unicode-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&at);
++        std::fs::create_dir_all(&at).expect("dir");
++        let _guard = Scratch(at.clone());
++
++        let nfc_name = "Súper_Ángel_ñ.mp3";
++        let nfd_name = "Su\u{0301}per_A\u{0301}ngel_n\u{0303}.mp3";
++        let nfd_mixed_case = "su\u{0301}per_a\u{0301}ngel_N\u{0303}.MP3";
++        std::fs::write(at.join(nfc_name), b"audio").expect("nfc file");
++
++        if at.join(nfd_name).exists() {
++            // Host filesystem already normalizes NFC/NFD.
++            return;
++        }
++
++        let q_nfd = CString::new(at.join(nfd_name).to_str().unwrap()).unwrap();
++        assert_eq!(
++            insensitive(&q_nfd).unwrap().to_str().unwrap(),
++            at.join(nfc_name).to_str().unwrap()
++        );
++
++        let q_mixed = CString::new(at.join(nfd_mixed_case).to_str().unwrap()).unwrap();
++        assert_eq!(
++            insensitive(&q_mixed).unwrap().to_str().unwrap(),
++            at.join(nfc_name).to_str().unwrap()
++        );
++
++        // Creating a sibling differing only in normalization makes lookup ambiguous.
++        std::fs::write(at.join(nfd_name), b"dup").expect("nfd file");
++        assert_eq!(insensitive(&q_mixed), None);
 +    }
  }

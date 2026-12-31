@@ -11,3 +11,8 @@ Keywords=CapCut;video;editor;Rosemary;macOS;launcher;
 StartupNotify=true
 SingleMainWindow=true
 MimeType=x-scheme-handler/capcut;
+Actions=LaunchCapCut;
+
+[Desktop Action LaunchCapCut]
+Name=Launch CapCut Directly
+Exec=cutmary --capcut

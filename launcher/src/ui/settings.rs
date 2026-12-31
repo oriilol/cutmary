@@ -1,11 +1,13 @@
 //! Settings tab: Cutmary, CapCut installation, Rosemary runtime, graphics.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
 
 use super::controller::{Activity, Change, Controller};
+use super::theme;
 use crate::config::{Choice, Config, Decorations, MenuPlacement, PresentMode, RunnerChoice, Theme, VERSION};
 use crate::drafts::{self, BrokenDraft};
 use crate::installer::Source;
@@ -106,12 +108,29 @@ pub fn build(ctl: &Rc<Controller>) -> gtk::Widget {
     });
     cutmary.add(&version_row);
 
-    let theme = combo(ctl, "App Theme", config.launcher.theme, |c, v: Theme| c.launcher.theme = v);
-    theme.connect_selected_notify({
-        let ctl = ctl.clone();
-        move |_| ctl.apply_theme()
+    let shortcut_row = adw::SwitchRow::builder()
+        .title("CapCut App Menu Shortcut")
+        .subtitle("Launch CapCut directly without opening Cutmary (opens Cutmary if it crashes)")
+        .active(ctl.capcut_shortcut_installed())
+        .build();
+    let updating_shortcut = Rc::new(Cell::new(false));
+    shortcut_row.connect_active_notify({
+        let (ctl, updating_shortcut) = (ctl.clone(), updating_shortcut.clone());
+        move |row| {
+            if updating_shortcut.get() {
+                return;
+            }
+            let enabled = row.is_active();
+            if let Err(e) = ctl.set_capcut_shortcut(enabled) {
+                updating_shortcut.set(true);
+                row.set_active(!enabled);
+                updating_shortcut.set(false);
+                ctl.toast_error(&format!("Could not update CapCut shortcut: {e}"));
+            }
+        }
     });
-    cutmary.add(&theme);
+    cutmary.add(&shortcut_row);
+
     cutmary.add(&switch(
         ctl,
         "Advanced Settings",
@@ -120,6 +139,20 @@ pub fn build(ctl: &Rc<Controller>) -> gtk::Widget {
         |c, v| c.launcher.advanced = v,
     ));
     page.add(&cutmary);
+
+    // ---- Appearance ---------------------------------------------------------
+    let appearance = adw::PreferencesGroup::builder()
+        .title("Appearance")
+        .description("Choose a color theme for the Cutmary launcher")
+        .build();
+    let (theme_gallery, theme_cards) = build_theme_gallery(ctl, config.launcher.theme);
+    let gallery_row = adw::PreferencesRow::builder()
+        .activatable(false)
+        .selectable(false)
+        .child(&theme_gallery)
+        .build();
+    appearance.add(&gallery_row);
+    page.add(&appearance);
 
     // ---- CapCut installation ------------------------------------------------
     let capcut = adw::PreferencesGroup::builder().title("CapCut Installation").build();
@@ -396,6 +429,16 @@ pub fn build(ctl: &Rc<Controller>) -> gtk::Widget {
             }
 
             if matches!(change, Change::Config | Change::Prefix) {
+                for (t, card, check) in &theme_cards {
+                    let selected = *t == config.launcher.theme;
+                    if selected {
+                        card.add_css_class("active");
+                    } else {
+                        card.remove_css_class("active");
+                    }
+                    check.set_visible(selected);
+                }
+
                 unbound.set_visible(config.launcher.advanced);
                 env_row.set_visible(config.launcher.advanced);
 
@@ -538,4 +581,112 @@ fn choose_prefix_dir(ctl: &Rc<Controller>) {
             ctl.update_config(|c| c.runtime.prefix_dir = custom);
         }
     });
+}
+
+fn build_theme_gallery(
+    ctl: &Rc<Controller>,
+    active: Theme,
+) -> (gtk::FlowBox, Vec<(Theme, gtk::Button, gtk::Image)>) {
+    let flow = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .homogeneous(true)
+        .min_children_per_line(2)
+        .max_children_per_line(4)
+        .row_spacing(10)
+        .column_spacing(10)
+        .css_classes(["cutmary-theme-gallery"])
+        .build();
+
+    let mut cards = Vec::with_capacity(Theme::ALL.len());
+    for &t in Theme::ALL {
+        let info = theme::preview(t);
+        let slug_class = format!("cutmary-swatch-{}", theme::css_slug(t));
+
+        // Miniature window preview: headerbar with 3 dots + card bar + accent CTA pill.
+        let bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .valign(gtk::Align::Fill)
+            .css_classes(["cutmary-theme-bar"])
+            .build();
+        for _ in 0..3 {
+            let dot = gtk::Box::builder()
+                .valign(gtk::Align::Center)
+                .css_classes(["cutmary-theme-dot"])
+                .build();
+            bar.append(&dot);
+        }
+
+        let card_line = gtk::Box::builder()
+            .hexpand(true)
+            .css_classes(["cutmary-theme-card-line"])
+            .build();
+        let pill = gtk::Box::builder()
+            .halign(gtk::Align::Center)
+            .css_classes(["cutmary-theme-pill"])
+            .build();
+        let body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .vexpand(true)
+            .valign(gtk::Align::Center)
+            .css_classes(["cutmary-theme-body"])
+            .build();
+        body.append(&card_line);
+        body.append(&pill);
+
+        let preview = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["cutmary-theme-preview"])
+            .build();
+        preview.append(&bar);
+        preview.append(&body);
+
+        let name = gtk::Label::builder()
+            .label(t.label())
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["cutmary-theme-name"])
+            .build();
+        let check = gtk::Image::builder()
+            .icon_name("cutmary-check-symbolic")
+            .pixel_size(14)
+            .visible(t == active)
+            .css_classes(["cutmary-theme-check"])
+            .build();
+        let title_row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).build();
+        title_row.append(&name);
+        title_row.append(&check);
+
+        let tagline = gtk::Label::builder()
+            .label(info.tagline)
+            .xalign(0.0)
+            .css_classes(["cutmary-theme-tagline"])
+            .build();
+
+        let inner = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
+        inner.append(&preview);
+        inner.append(&title_row);
+        inner.append(&tagline);
+
+        let button = gtk::Button::builder()
+            .child(&inner)
+            .css_classes(["flat", "cutmary-theme-card", &slug_class])
+            .build();
+        if t == active {
+            button.add_css_class("active");
+        }
+        button.connect_clicked({
+            let ctl = ctl.clone();
+            move |_| {
+                ctl.update_config(|c| c.launcher.theme = t);
+                ctl.apply_theme();
+            }
+        });
+
+        flow.insert(&button, -1);
+        cards.push((t, button, check));
+    }
+
+    (flow, cards)
 }
