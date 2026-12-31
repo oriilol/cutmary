@@ -602,6 +602,87 @@ fn safe_file_component(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect()
 }
 
+/// Summary of leftover installer files reclaimed from cache/data directories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub files_removed: usize,
+    pub bytes_reclaimed: u64,
+}
+
+fn is_cache_dmg(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dmg") || lower.ends_with(".dmg.part")
+}
+
+/// Removes orphan `*.dmg` and `*.dmg.part` files inside `cache_dir`, skipping any
+/// paths listed in `keep` (e.g. an active resumable download or user-selected DMG).
+pub fn clean_cache_dmgs(cache_dir: &Path, keep: &[&Path]) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return report;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.iter().any(|k| *k == path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_cache_dmg(name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            report.files_removed += 1;
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(meta.len());
+        }
+    }
+    report
+}
+
+/// Reclaims leftover installer artifacts on launcher startup:
+/// - Always removes an abandoned `staging/` directory (extraction cannot resume).
+/// - When `CapCut.app` is already installed, also removes any stale `CapCut.app.old`
+///   and any orphan `*.dmg` / `*.dmg.part` files left in `~/.cache/cutmary/`.
+pub fn clean_startup_leftovers(paths: &Paths, log: &Log) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    let staging = paths.staging_dir();
+    if fs::symlink_metadata(&staging).is_ok() {
+        let size = util::dir_size(&staging);
+        if util::remove_any(&staging).is_ok() {
+            report.files_removed += 1;
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(size);
+        }
+    }
+    if paths.app_bundle().exists() {
+        let old = paths.app_bundle().with_extension("app.old");
+        if fs::symlink_metadata(&old).is_ok() {
+            let size = util::dir_size(&old);
+            if util::remove_any(&old).is_ok() {
+                report.files_removed += 1;
+                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(size);
+            }
+        }
+        let cache = clean_cache_dmgs(&paths.cache_dir, &[]);
+        report.files_removed += cache.files_removed;
+        report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(cache.bytes_reclaimed);
+    }
+    if report.files_removed > 0 {
+        log.info(format!(
+            "cleaned {} leftover installer artifact(s) ({})",
+            report.files_removed,
+            util::format_bytes(report.bytes_reclaimed)
+        ));
+    }
+    report
+}
+
 /// Runs the whole pipeline on the calling (worker) thread.
 pub fn run_install(
     paths: &Paths,
@@ -649,6 +730,15 @@ fn install_inner(
             let release = resolve_latest(&client).map_err(fail)?;
             log.info(format!("latest CapCut {} at {}", release.version, release.url));
             let dmg = paths.cache_dir.join(format!("CapCut-{}.dmg", safe_file_component(&release.version)));
+            let part = dmg.with_extension("dmg.part");
+            let evicted = clean_cache_dmgs(&paths.cache_dir, &[&dmg, &part]);
+            if evicted.files_removed > 0 {
+                log.info(format!(
+                    "removed {} stale cached DMG file(s) ({})",
+                    evicted.files_removed,
+                    util::format_bytes(evicted.bytes_reclaimed)
+                ));
+            }
             if dmg.is_file() {
                 log.info(format!("reusing cached {}", dmg.display()));
             } else {
@@ -749,8 +839,19 @@ fn install_inner(
     };
     let text = toml::to_string_pretty(&record).map_err(|e| fail(e.to_string()))?;
     fs::write(paths.install_record(), text)?;
-    if downloaded {
+    let cleaned = match &options.source {
+        Source::Download => clean_cache_dmgs(&paths.cache_dir, &[]),
+        Source::LocalDmg(p) => clean_cache_dmgs(&paths.cache_dir, &[p.as_path()]),
+    };
+    if downloaded && dmg.exists() {
         let _ = fs::remove_file(&dmg);
+    }
+    if cleaned.files_removed > 0 {
+        log.info(format!(
+            "removed {} cached installer file(s) ({})",
+            cleaned.files_removed,
+            util::format_bytes(cleaned.bytes_reclaimed)
+        ));
     }
     report.force(Step::Finalize, 1.0, "Done".into());
     log.info(format!(
@@ -950,6 +1051,56 @@ Size = 1234
     fn sanitizes_cache_names() {
         assert_eq!(safe_file_component("9.8.0.4799"), "9.8.0.4799");
         assert_eq!(safe_file_component("9.8,abc/../x"), "9.8_abc_.._x");
+    }
+
+    #[test]
+    fn cleans_orphan_dmgs_and_startup_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::resolve(|k| (k == "HOME").then(|| dir.path().as_os_str().to_owned()), false);
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+        fs::create_dir_all(&paths.staging_dir()).unwrap();
+        fs::write(paths.staging_dir().join("junk"), vec![0u8; 64]).unwrap();
+
+        let keep_dmg = paths.cache_dir.join("CapCut-9.9.0.dmg");
+        let old_dmg = paths.cache_dir.join("CapCut-9.8.0.dmg");
+        let stale_part = paths.cache_dir.join("CapCut-9.8.0.dmg.part");
+        let other = paths.cache_dir.join("keep.txt");
+        fs::write(&keep_dmg, vec![1u8; 100]).unwrap();
+        fs::write(&old_dmg, vec![2u8; 200]).unwrap();
+        fs::write(&stale_part, vec![3u8; 300]).unwrap();
+        fs::write(&other, b"ok").unwrap();
+
+        // While downloading a new version, keep only the target paths.
+        let r1 = clean_cache_dmgs(&paths.cache_dir, &[&keep_dmg]);
+        assert_eq!(r1.files_removed, 2);
+        assert_eq!(r1.bytes_reclaimed, 500);
+        assert!(keep_dmg.exists());
+        assert!(other.exists());
+        assert!(!old_dmg.exists());
+        assert!(!stale_part.exists());
+
+        // Before CapCut.app is installed, startup cleans staging/ but leaves the pending DMG alone.
+        let log = Log::open(paths.latest_log());
+        let r2 = clean_startup_leftovers(&paths, &log);
+        assert_eq!(r2.files_removed, 1);
+        assert!(!paths.staging_dir().exists());
+        assert!(keep_dmg.exists());
+
+        // Once CapCut.app is installed, startup removes CapCut.app.old and any cached DMGs/parts.
+        fs::create_dir_all(paths.app_bundle().join("Contents")).unwrap();
+        let old_app = paths.app_bundle().with_extension("app.old");
+        fs::create_dir_all(&old_app).unwrap();
+        fs::write(old_app.join("oldbin"), vec![4u8; 50]).unwrap();
+        let leftover_part = paths.cache_dir.join("CapCut-9.9.0.dmg.part");
+        fs::write(&leftover_part, vec![5u8; 75]).unwrap();
+
+        let r3 = clean_startup_leftovers(&paths, &log);
+        assert_eq!(r3.files_removed, 3); // CapCut.app.old + keep_dmg + leftover_part
+        assert_eq!(r3.bytes_reclaimed, 50 + 100 + 75);
+        assert!(!old_app.exists());
+        assert!(!keep_dmg.exists());
+        assert!(!leftover_part.exists());
+        assert!(other.exists());
     }
 
     /// Full pipeline against the real CDN. Opt-in, downloads ~1 GB:

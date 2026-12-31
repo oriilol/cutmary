@@ -858,10 +858,24 @@ index 08e77ef0..11ed8e09 100644
 +    }
  }
 diff --git a/crates/darwin/src/dispatch/sync.rs b/crates/darwin/src/dispatch/sync.rs
-index a117644e..07339932 100644
+index a117644e..e73648cb 100644
 --- a/crates/darwin/src/dispatch/sync.rs
 +++ b/crates/darwin/src/dispatch/sync.rs
-@@ -247,6 +247,16 @@ pub unsafe extern "C" fn apply_f(iterations: usize, _queue: u64, context: u64, w
+@@ -6,6 +6,13 @@ use super::object::{self, Function, Header, Kind};
+ use super::queue;
+ use super::time;
+ 
++fn stall_stats_enabled() -> bool {
++    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::env::var_os("ROSEMARY_METAL_STATS").is_some_and(|v| v != "0" && !v.is_empty())
++    });
++    *ENABLED
++}
++
+ /// What a group runs when it empties: a queue and the work to put on it.
+ enum Notify {
+     Block {
+@@ -247,6 +254,16 @@ pub unsafe extern "C" fn apply_f(iterations: usize, _queue: u64, context: u64, w
      }
  }
  
@@ -878,6 +892,121 @@ index a117644e..07339932 100644
  /// `void dispatch_group_async(dispatch_group_t, dispatch_queue_t, dispatch_block_t)`.
  ///
  /// The block is copied, as `dispatch_async` copies one, and run through the
+@@ -289,6 +306,7 @@ pub unsafe extern "C" fn group_wait(handle: u64, timeout: u64) -> i64 {
+     let Some(g) = (unsafe { group(handle) }) else {
+         return 0;
+     };
++    let started = std::time::Instant::now();
+     let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
+     loop {
+         if state.count == 0 {
+@@ -306,6 +324,10 @@ pub unsafe extern "C" fn group_wait(handle: u64, timeout: u64) -> i64 {
+                     .unwrap_or_else(|e| e.into_inner());
+                 state = next;
+                 if expired.timed_out() && state.count != 0 {
++                    let elapsed_ms = started.elapsed().as_millis();
++                    if stall_stats_enabled() && elapsed_ms >= 500 {
++                        eprintln!("rosemary: dispatch: group_wait timed_out after {elapsed_ms}ms");
++                    }
+                     return 1;
+                 }
+             }
+@@ -365,6 +387,7 @@ pub unsafe extern "C" fn semaphore_wait(handle: u64, timeout: u64) -> i64 {
+     // is already counted, and a signal meanwhile leaves a wakeup for it.
+     drop(state);
+     crate::idle::reached(crate::idle::Idle::Wait);
++    let started = std::time::Instant::now();
+     let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+     loop {
+         if state.wakeups > 0 {
+@@ -383,6 +406,12 @@ pub unsafe extern "C" fn semaphore_wait(handle: u64, timeout: u64) -> i64 {
+                     .unwrap_or_else(|e| e.into_inner());
+                 state = next;
+                 if expired.timed_out() && state.wakeups == 0 {
++                    let elapsed_ms = started.elapsed().as_millis();
++                    if stall_stats_enabled() && elapsed_ms >= 500 {
++                        eprintln!(
++                            "rosemary: dispatch: semaphore_wait timed_out after {elapsed_ms}ms"
++                        );
++                    }
+                     break;
+                 }
+             }
+diff --git a/crates/darwin/src/fenv.rs b/crates/darwin/src/fenv.rs
+index aa94273f..02d40b26 100644
+--- a/crates/darwin/src/fenv.rs
++++ b/crates/darwin/src/fenv.rs
+@@ -100,6 +100,9 @@ fn install(env: &Fenv) {
+ 
+ /// `int fegetenv(fenv_t *envp)`.
+ pub unsafe extern "C" fn fegetenv(envp: *mut Fenv) -> c_int {
++    if envp.is_null() {
++        return -1;
++    }
+     // SAFETY: the caller passes a writable `fenv_t`.
+     unsafe { envp.write(current()) };
+     0
+@@ -107,6 +110,10 @@ pub unsafe extern "C" fn fegetenv(envp: *mut Fenv) -> c_int {
+ 
+ /// `int fesetenv(const fenv_t *envp)`.
+ pub unsafe extern "C" fn fesetenv(envp: *const Fenv) -> c_int {
++    if envp.is_null() {
++        install(&FE_DFL_ENV);
++        return 0;
++    }
+     // SAFETY: the caller passes a readable `fenv_t`, `FE_DFL_ENV` included.
+     install(unsafe { &*envp });
+     0
+@@ -115,6 +122,9 @@ pub unsafe extern "C" fn fesetenv(envp: *const Fenv) -> c_int {
+ /// `int feholdexcept(fenv_t *envp)`: save, then clear every flag and mask every
+ /// exception.
+ pub unsafe extern "C" fn feholdexcept(envp: *mut Fenv) -> c_int {
++    if envp.is_null() {
++        return -1;
++    }
+     let saved = current();
+     // SAFETY: as `fegetenv`.
+     unsafe { envp.write(saved) };
+@@ -134,7 +144,11 @@ pub unsafe extern "C" fn feupdateenv(envp: *const Fenv) -> c_int {
+     let now = current();
+     let raised = (now.status | now.mxcsr as u16) & FE_ALL_EXCEPT;
+     // SAFETY: as `fesetenv`.
+-    install(unsafe { &*envp });
++    install(if envp.is_null() {
++        &FE_DFL_ENV
++    } else {
++        unsafe { &*envp }
++    });
+     let mut x87 = store_x87();
+     x87.status |= raised;
+     load_x87(&x87);
+@@ -152,6 +166,10 @@ exports::exports! {
+         "feupdateenv" => feupdateenv,
+     }
+     data {
++        // C identifiers `_FE_DFL_ENV` and `_FE_DFL_DISABLE_SSE_DENORMS_ENV` carry
++        // an additional Mach-O leading underscore (`__FE_DFL_*`).
++        "__FE_DFL_ENV" => &raw const FE_DFL_ENV as usize as u64,
++        "__FE_DFL_DISABLE_SSE_DENORMS_ENV" => &raw const FE_DFL_DISABLE_SSE_DENORMS_ENV as usize as u64,
+         "_FE_DFL_ENV" => &raw const FE_DFL_ENV as usize as u64,
+         "_FE_DFL_DISABLE_SSE_DENORMS_ENV" => &raw const FE_DFL_DISABLE_SSE_DENORMS_ENV as usize as u64,
+     }
+diff --git a/crates/darwin/src/fs.rs b/crates/darwin/src/fs.rs
+index f07f6c29..ee1a8986 100644
+--- a/crates/darwin/src/fs.rs
++++ b/crates/darwin/src/fs.rs
+@@ -4,6 +4,11 @@ use std::path::Path;
+ 
+ use crate::stat::{DARWIN_PATH_MAX, guest_path, may_write, with_fallback};
+ 
++/// Translate a guest macOS path to the corresponding Linux host path.
++pub fn host_path(guest: &str) -> std::path::PathBuf {
++    prefix::ns::host_path(guest)
++}
++
+ /// The host path `path` names, or `None` for a null pointer.
+ fn host(path: *const c_char) -> Option<CString> {
+     if path.is_null() {
 diff --git a/crates/darwin/src/kqueue.rs b/crates/darwin/src/kqueue.rs
 index d641e342..62d7657a 100644
 --- a/crates/darwin/src/kqueue.rs

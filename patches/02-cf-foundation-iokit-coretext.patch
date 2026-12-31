@@ -300,6 +300,27 @@ index 7d2c5e9a..5793fbc0 100644
  /// `CFArrayRef CFArrayCreateCopy(CFAllocatorRef, CFArrayRef)`
  ///
  /// Immutable, and the values are retained under the original's own callbacks -
+diff --git a/crates/corefoundation/src/boxed.rs b/crates/corefoundation/src/boxed.rs
+index 229f76bb..f52b6ae3 100644
+--- a/crates/corefoundation/src/boxed.rs
++++ b/crates/corefoundation/src/boxed.rs
+@@ -74,3 +74,16 @@ pub unsafe fn contents<'a, T>(object: CFTypeRef, class: &'static Class) -> Optio
+         (!(*body).contents.is_null()).then(|| &mut *(*body).contents)
+     }
+ }
++
++/// Shared access for boxed values with interior synchronization.
++///
++/// # Safety
++/// The caller must keep the object alive for the borrow, use its registered
++/// type, and exclude mutable borrows of the same boxed value.
++pub unsafe fn contents_shared<'a, T>(object: CFTypeRef, class: &'static Class) -> Option<&'a T> {
++    if !unsafe { crate::base::is_kind_of(object, class) } {
++        return None;
++    }
++    // SAFETY: the object's class fixes the body layout and its lifetime.
++    unsafe { (*(object as *const Body<T>)).contents.as_ref() }
++}
 diff --git a/crates/corefoundation/src/diskarbitration.rs b/crates/corefoundation/src/diskarbitration.rs
 index 779f97a4..52cc9c12 100644
 --- a/crates/corefoundation/src/diskarbitration.rs

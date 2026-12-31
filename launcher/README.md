@@ -69,7 +69,7 @@ All of these variables exist in the Rosemary revision pinned by `scripts/build-r
 | `~/.local/share/cutmary/CapCut.app` | prepared CapCut bundle |
 | `~/.local/share/cutmary/install.toml` | installed version, thinning savings |
 | `~/.local/share/cutmary/logs/latest.log` | launcher + Rosemary output (`previous.log` = last session) |
-| `~/.cache/cutmary/` | in-progress DMG download (resumable, deleted after install) |
+| `~/.cache/cutmary/` | in-progress DMG download (resumable; orphan `*.dmg`/`*.dmg.part` cleaned automatically on startup and after install) |
 | `~/.local/share/rosemary/prefixes/default` | Rosemary prefix (CapCut projects live under `root/Users/<you>/Movies/CapCut`) |
 
 Closing Cutmary's window during a CapCut session hides the launcher. This keeps
@@ -81,7 +81,7 @@ process exits while CapCut keeps running, a later launch can reattach through
 On the AppImage, keep the file at a stable path. If you move it, use **Launch**
 again to refresh the link handler. `xdg-mime query default x-scheme-handler/capcut`
 shows the desktop entry in use. Start with
-`APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.2.0-x86_64.AppImage` if FUSE is unavailable.
+`APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.3.0-x86_64.AppImage` if FUSE is unavailable.
 
 ## Build
 

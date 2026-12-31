@@ -952,6 +952,57 @@ index 00000000..5241c04c
 +    out.push(("_malloc_logger".to_string(), corefoundation::base::global_cell("_malloc_logger", 0)));
 +    out
 +}
+diff --git a/crates/appkit/src/cgcontext.rs b/crates/appkit/src/cgcontext.rs
+index 6fc2175d..4199cbbe 100644
+--- a/crates/appkit/src/cgcontext.rs
++++ b/crates/appkit/src/cgcontext.rs
+@@ -1335,6 +1335,32 @@ pub unsafe extern "C" fn CGAffineTransformInvert(t: CGAffineTransform) -> CGAffi
+     t.inverse().unwrap_or(t)
+ }
+ 
++pub unsafe extern "C" fn CGAffineTransformMakeRotation(angle: f64) -> CGAffineTransform {
++    let (s, c) = angle.sin_cos();
++    CGAffineTransform {
++        a: c,
++        b: s,
++        c: -s,
++        d: c,
++        tx: 0.0,
++        ty: 0.0,
++    }
++}
++
++pub unsafe extern "C" fn CGAffineTransformRotate(
++    transform: CGAffineTransform,
++    angle: f64,
++) -> CGAffineTransform {
++    unsafe { CGAffineTransformMakeRotation(angle) }.then(transform)
++}
++
++pub unsafe extern "C" fn CGAffineTransformEqualToTransform(
++    t1: CGAffineTransform,
++    t2: CGAffineTransform,
++) -> u8 {
++    u8::from(t1 == t2)
++}
++
+ pub unsafe extern "C" fn CGAffineTransformIsIdentity(t: CGAffineTransform) -> u8 {
+     u8::from(t == IDENTITY)
+ }
+@@ -1596,10 +1622,13 @@ exports::exports! {
+         "CGAffineTransformMake" => CGAffineTransformMake,
+         "CGAffineTransformMakeScale" => CGAffineTransformMakeScale,
+         "CGAffineTransformMakeTranslation" => CGAffineTransformMakeTranslation,
++        "CGAffineTransformMakeRotation" => CGAffineTransformMakeRotation,
+         "CGAffineTransformConcat" => CGAffineTransformConcat,
+         "CGAffineTransformScale" => CGAffineTransformScale,
+         "CGAffineTransformTranslate" => CGAffineTransformTranslate,
++        "CGAffineTransformRotate" => CGAffineTransformRotate,
+         "CGAffineTransformInvert" => CGAffineTransformInvert,
++        "CGAffineTransformEqualToTransform" => CGAffineTransformEqualToTransform,
+         "CGAffineTransformIsIdentity" => CGAffineTransformIsIdentity,
+         "CGRectApplyAffineTransform" => CGRectApplyAffineTransform,
+         "CGColorCreate" => CGColorCreate,
 diff --git a/crates/appkit/src/cgfont.rs b/crates/appkit/src/cgfont.rs
 index 64223891..d1a4d95e 100644
 --- a/crates/appkit/src/cgfont.rs
@@ -7232,10 +7283,10 @@ index 00000000..c55ce35e
 +    }
 +}
 diff --git a/crates/appkit/src/opengl.rs b/crates/appkit/src/opengl.rs
-index a1151f4f..07da0ae0 100644
+index a1151f4f..b5e1fb9b 100644
 --- a/crates/appkit/src/opengl.rs
 +++ b/crates/appkit/src/opengl.rs
-@@ -73,6 +73,11 @@ struct Cell {
+@@ -73,8 +73,17 @@ struct Cell {
  struct Shared {
      /// The thread the SDL context itself is current on, while one holds it.
      owner: Option<std::thread::ThreadId>,
@@ -7246,8 +7297,14 @@ index a1151f4f..07da0ae0 100644
 +    timed_out_owner: Option<std::thread::ThreadId>,
      /// Whether another thread is waiting for the holder to give it up.
      wanted: bool,
++    /// Set once more than one thread has asked for this context; thereafter
++    /// `clearCurrentContext` releases primary ownership immediately instead of
++    /// leaving it lingering on the previous thread.
++    contended: bool,
      /// Whether the two below have been read off the SDL context yet, which can
-@@ -707,29 +712,62 @@ unsafe extern "C" fn clear_drawable(receiver: Id, _sel: Sel) {
+     /// only happen on the thread it is current on.
+     probed: bool,
+@@ -707,29 +716,62 @@ unsafe extern "C" fn clear_drawable(receiver: Id, _sel: Sel) {
      context.view = std::ptr::null_mut();
  }
  
@@ -7315,7 +7372,7 @@ index a1151f4f..07da0ae0 100644
  }
  
  fn drawable(context: &Context) -> sdl3::Window {
-@@ -897,6 +935,9 @@ thread_local! {
+@@ -897,6 +939,9 @@ thread_local! {
          const { std::cell::Cell::new((std::ptr::null_mut(), std::ptr::null_mut(), None)) };
      // Ownership must be released even when a guest's render thread exits.
      static BINDING: ThreadBinding = const { ThreadBinding(std::cell::Cell::new(std::ptr::null_mut())) };
@@ -7325,7 +7382,21 @@ index a1151f4f..07da0ae0 100644
  }
  
  /// `ROSEMARY_GL_DEBUG`, read once: it is asked on every make-current.
-@@ -990,22 +1031,66 @@ fn note_bound_locked(
+@@ -906,6 +951,13 @@ fn gl_debug() -> bool {
+     *DEBUG
+ }
+ 
++fn metal_stats_enabled() -> bool {
++    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::env::var_os("ROSEMARY_METAL_STATS").is_some_and(|v| v != "0" && !v.is_empty())
++    });
++    *ENABLED
++}
++
+ /// Which window each thread has bound, and through which context.
+ ///
+ /// EGL lets a window surface be current on one thread at a time, whatever the
+@@ -990,22 +1042,66 @@ fn note_bound_locked(
      release_retired_drawables(me, Some(window as usize));
  }
  
@@ -7400,7 +7471,7 @@ index a1151f4f..07da0ae0 100644
  }
  
  #[cfg(test)]
-@@ -1127,7 +1212,10 @@ fn restore_current_drawable(receiver: Id) {
+@@ -1127,7 +1223,10 @@ fn restore_current_drawable(receiver: Id) {
          return;
      }
      drop(state);
@@ -7412,7 +7483,7 @@ index a1151f4f..07da0ae0 100644
          restore_popup_swap_interval(receiver, native, window);
          chrome_blit::fit_viewport(drawable_window(context), window, native);
      } else {
-@@ -1138,11 +1226,14 @@ fn restore_current_drawable(receiver: Id) {
+@@ -1138,11 +1237,14 @@ fn restore_current_drawable(receiver: Id) {
      }
  }
  
@@ -7429,7 +7500,17 @@ index a1151f4f..07da0ae0 100644
          bound.retain(|(thread, _, _)| *thread != me);
          release_retired_drawables(me, None);
      }
-@@ -1168,7 +1259,7 @@ fn claim_window(receiver: Id, window: sdl3::Window) {
+@@ -1154,6 +1256,9 @@ fn unbind_here() {
+ /// Bounded by [`HANDOFF`], after which the bind is attempted anyway and fails
+ /// by name if the other thread still has it.
+ fn claim_window(receiver: Id, window: sdl3::Window) {
++    if context_of(receiver).view.is_null() && sdl3::video::egl::available() {
++        return;
++    }
+     let me = std::thread::current().id();
+     let holder = BOUND
+         .lock()
+@@ -1168,15 +1273,26 @@ fn claim_window(receiver: Id, window: sdl3::Window) {
      };
      let cell = shared_of(context_of(context));
      let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -7438,15 +7519,26 @@ index a1151f4f..07da0ae0 100644
          return;
      }
      state.set_wanted(true);
-@@ -1177,6 +1268,7 @@ fn claim_window(receiver: Id, window: sdl3::Window) {
++    let started = std::time::Instant::now();
+     let (mut state, wait) = cell
+         .released
          .wait_timeout_while(state, HANDOFF, |state| state.owner == Some(thread))
          .unwrap_or_else(|e| e.into_inner());
++    let elapsed_ms = started.elapsed().as_millis();
++    if metal_stats_enabled() && (wait.timed_out() || elapsed_ms >= 50) {
++        eprintln!(
++            "rosemary: gl: handoff claim_window wait={}ms timed_out={} view_null={}",
++            elapsed_ms,
++            wait.timed_out(),
++            context_of(receiver).view.is_null()
++        );
++    }
      if wait.timed_out() {
 +        state.timed_out_owner = state.owner;
          state.set_wanted(false);
      }
  }
-@@ -1190,6 +1282,7 @@ fn let_go(receiver: Id) {
+@@ -1190,6 +1306,7 @@ fn let_go(receiver: Id) {
      let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
      if state.owner == Some(std::thread::current().id()) {
          state.owner = None;
@@ -7454,7 +7546,17 @@ index a1151f4f..07da0ae0 100644
          state.set_wanted(false);
          cell.released.notify_all();
      }
-@@ -1286,6 +1379,7 @@ pub fn release_for_other_threads() {
+@@ -1250,6 +1367,9 @@ fn sibling(
+ /// program whose main thread never gets there is slow to start rather than
+ /// hung.
+ const HANDOFF: std::time::Duration = std::time::Duration::from_secs(2);
++/// Shorter handoff budget for offscreen (`view == nil`) EGL contexts that can
++/// safely fall back to a shared EGL sibling context without freezing playback.
++const OFFSCREEN_HANDOFF: std::time::Duration = std::time::Duration::from_millis(20);
+ 
+ /// Give up the SDL context if this thread holds it, or still has it bound, and
+ /// another is waiting.
+@@ -1286,6 +1406,7 @@ pub fn release_for_other_threads() {
      unbind_here();
      BINDING.with(|binding| binding.0.set(std::ptr::null_mut()));
      state.owner = None;
@@ -7462,7 +7564,7 @@ index a1151f4f..07da0ae0 100644
      state.set_wanted(false);
      CURRENT.set(std::ptr::null_mut());
      cell.released.notify_all();
-@@ -1349,19 +1443,26 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
+@@ -1349,19 +1470,42 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
      // makes on the thread it sets its renderer up on are only *some* of them
      // shared, so the context itself is worth waiting for and a sibling is the
      // fallback rather than the answer.
@@ -7482,17 +7584,33 @@ index a1151f4f..07da0ae0 100644
 +    if let Some(owner) = state.owner
 +        && owner != thread
 +    {
++        state.contended = true;
 +        let already_fell_back = state.timed_out_owner == Some(owner)
 +            || state.siblings.iter().any(|(t, _)| *t == thread);
 +        if !already_fell_back {
 +            state.set_wanted(true);
++            let timeout = if context.view.is_null() && state.egl {
++                OFFSCREEN_HANDOFF
++            } else {
++                HANDOFF
++            };
++            let started = std::time::Instant::now();
 +            let (guard, wait) = cell
 +                .released
-+                .wait_timeout_while(state, HANDOFF, |state| {
++                .wait_timeout_while(state, timeout, |state| {
 +                    state.owner.is_some_and(|owner| owner != thread)
 +                })
 +                .unwrap_or_else(|e| e.into_inner());
 +            state = guard;
++            let elapsed_ms = started.elapsed().as_millis();
++            if metal_stats_enabled() && (wait.timed_out() || elapsed_ms >= 50) {
++                eprintln!(
++                    "rosemary: gl: handoff make_current wait={}ms timed_out={} view_null={}",
++                    elapsed_ms,
++                    wait.timed_out(),
++                    context.view.is_null()
++                );
++            }
 +            if wait.timed_out() {
 +                state.timed_out_owner = state.owner;
 +                state.set_wanted(false);
@@ -7502,7 +7620,7 @@ index a1151f4f..07da0ae0 100644
              }
          }
      }
-@@ -1382,16 +1483,30 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
+@@ -1382,16 +1526,30 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
  
      // Still bound from before this thread's last clear - see
      // `clear_current_context` - so there is nothing to ask the driver for.
@@ -7540,7 +7658,7 @@ index a1151f4f..07da0ae0 100644
          // Read off the context now that it is current, which is the only place
          // either answer can be had: the version is what a sibling has to be
          // asked for, and whether SDL's handle is the EGL one is what says a
-@@ -1403,9 +1518,11 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
+@@ -1403,9 +1561,11 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
              install_debug_output();
          }
      }
@@ -7554,7 +7672,21 @@ index a1151f4f..07da0ae0 100644
              if !sdl3::video::gl_set_swap_interval(interval) {
                  objc::fail!(
                      "-[NSOpenGLContext makeCurrentContext]: SDL could not set swap interval \
-@@ -2059,7 +2176,78 @@ unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
+@@ -1993,8 +2153,11 @@ unsafe extern "C" fn clear_current_context(_class: Id, _sel: Sel) {
+         return;
+     }
+     let cell = shared_of(context_of(receiver));
+-    let wanted = cell.state.lock().unwrap_or_else(|e| e.into_inner()).wanted;
+-    match wanted {
++    let release_now = {
++        let state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
++        state.owner == Some(std::thread::current().id()) && (state.wanted || state.contended)
++    };
++    match release_now {
+         true => let_go(receiver),
+         false => LINGERING.set(receiver),
+     }
+@@ -2059,7 +2222,78 @@ unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
          if sdl3::video::gl_current_window() == window {
              chrome_blit::mask_outside_logical_frame(drawable_window(context_of(receiver)), window);
          }
@@ -7633,7 +7765,7 @@ index a1151f4f..07da0ae0 100644
      }
  }
  
-@@ -2420,6 +2608,41 @@ mod chrome_blit {
+@@ -2420,6 +2654,41 @@ mod chrome_blit {
          (x, y, w, (clip.y + clip.h - top).clamp(0, h))
      }
  
@@ -7675,7 +7807,7 @@ index a1151f4f..07da0ae0 100644
      /// Initialize GL's default viewport for AppKit's drawable, and adjust it
      /// when AppKit's logical content changes without rebinding the context.
      /// If the guest explicitly replaces that viewport, leave its GL state alone.
-@@ -2448,6 +2671,9 @@ mod chrome_blit {
+@@ -2448,6 +2717,9 @@ mod chrome_blit {
              crate::window::content_inset(object),
          );
          let whole = target == (0, 0, pixels.0, pixels.1);
@@ -7685,7 +7817,7 @@ index a1151f4f..07da0ae0 100644
          let mut fitted = FITTED.lock().unwrap_or_else(|e| e.into_inner());
          // A viewport belongs to the context and survives SDL window rebinding.
          let item = fitted
-@@ -2608,7 +2834,11 @@ mod chrome_blit {
+@@ -2608,7 +2880,11 @@ mod chrome_blit {
          };
          // SAFETY: a current context, and entry points of its GL.
          unsafe {

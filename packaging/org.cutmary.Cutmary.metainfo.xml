@@ -57,6 +57,11 @@
     <content_attribute id="social-info">mild</content_attribute>
   </content_rating>
   <releases>
+    <release version="0.3.0" date="2026-12-31">
+      <description>
+        <p>Hardware-accelerated H.264 decoding (NVDEC / VA-API with automatic software fallback), fixed 2K60 H.264 NVENC export with fused AVX2 BT.709 conversion (~115-120 fps, eliminating green/corrupt software HEVC exports via AVAssetWriter and MetalPerformanceShaders), major playback fluidity overhaul fixing multi-threaded offscreen OpenGL context handoff stalls and adding CoreVideo Metal texture pool reuse, 24 new Accelerate/vDSP/vForce/vImage audio and imaging symbols plus Darwin fenv fixes for speed/pitch audio effects, and automatic cleanup of orphan DMG downloads in the launcher.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-03">
       <description>
         <p>Native fractional Wayland HiDPI rendering, hardware-accelerated H.264 export (NVENC / VA-API with software fallback), Linux XDG user folders and desktop notifications, Wayland maximize/focus and Flutter modal input fixes, CEF vDSP FFT support, Metal 3/hidden-layer throttling, faster asset cache and staging pools, and clean CapCut exit detection.</p>

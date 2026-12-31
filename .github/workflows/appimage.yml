@@ -31,7 +31,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libglib2.0-dev \
-            libcurl4-openssl-dev libxkbcommon-dev zlib1g-dev desktop-file-utils appstream
+            libavcodec-dev libavutil-dev libcurl4-openssl-dev libxkbcommon-dev zlib1g-dev desktop-file-utils appstream
           rustup update stable
           rustup default stable
 

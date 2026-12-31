@@ -84,6 +84,7 @@ impl Controller {
             window: glib::WeakRef::new(),
         });
         this.refresh_installed();
+        installer::clean_startup_leftovers(&this.paths, &this.log);
         this.adopt_running_session();
         this.run_preflight();
         this

@@ -10,7 +10,7 @@ The x86_64 AppImage and Flatpak package Cutmary, patched Rosemary and 7-Zip. Cut
 
 ### Try the AppImage
 
-Keep the file at a stable path, make it executable and open it. The host needs GTK 4.12+, Libadwaita 1.5+, `xdg-utils`, SDL3, turbojpeg, WebP, Vulkan with a GPU driver, libcurl, zlib, and `ffmpeg` (for H.264 video export, with NVENC or VA-API hardware acceleration when supported). Where FUSE is unavailable, start with `APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.2.0-x86_64.AppImage`.
+Keep the file at a stable path, make it executable and open it. The host needs GTK 4.12+, Libadwaita 1.5+, `xdg-utils`, SDL3, turbojpeg, WebP, Vulkan with a GPU driver, libcurl, zlib, and `ffmpeg` (for H.264 video export and hardware decoding, with NVENC/NVDEC or VA-API acceleration when supported). Where FUSE is unavailable, start with `APPIMAGE_EXTRACT_AND_RUN=1 ./Cutmary-0.3.0-x86_64.AppImage`.
 
 1. Leave **Runner** set to **Auto-detected** in Settings to use the packaged runtime.
 2. From **Home**, choose **Install CapCut** to download the official DMG, or **Use local .dmg…** to select your own. Tested with CapCut 9.8.0.4799 and 9.9.0.4841. The online installer follows the current download.
@@ -19,7 +19,7 @@ Keep the file at a stable path, make it executable and open it. The host needs G
 
 ### Try the Flatpak or Arch package
 
-Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.2.0-x86_64.flatpak`. It uses the GNOME 50 runtime. Cutmary starts the included Rosemary on the host, which provides glibc 2.39 or newer and the graphics and media libraries. Browser sign-in uses `xdg-mime` from the host's `xdg-utils` package.
+Install the Flatpak bundle with `flatpak install --user ./Cutmary-0.3.0-x86_64.flatpak`. It uses the GNOME 50 runtime. Cutmary starts the included Rosemary on the host, which provides glibc 2.39 or newer and the graphics and media libraries. Browser sign-in uses `xdg-mime` from the host's `xdg-utils` package.
 
 Install the Arch package with `sudo pacman -U ./cutmary-git-*.pkg.tar.zst`. Select the patched Rosemary executable in **Settings → Runtime (Rosemary)** or put it on PATH.
 
@@ -44,6 +44,40 @@ ROSEMARY_BIN="$PWD/work/rosemary-src/target/release/rosemary" \
 
 The build writes `dist/Cutmary-<version>-x86_64.AppImage`. Set `SEVENZZ_BIN` if the official `7zz` executable is outside your PATH. [Launcher settings and packaging instructions](launcher/README.md)
 
+### Test H.264 hardware playback from source
+
+Hardware H.264 decoding (`VTDecompressionSession` via NVDEC → VA-API → automatic software fallback) is enabled by default in 0.3.0 (`ROSEMARY_VT_DECODE=0` or `ROSEMARY_VT_SOFTWARE=1` disables it). Build Rosemary with the FFmpeg development headers installed (on Ubuntu, `libavcodec-dev` and `libavutil-dev`). The decoder loads the matching major version of the host's `libavcodec` at runtime; missing headers, a different ABI or an unavailable device fall back cleanly to software decoding.
+
+Close CapCut between runs. From this checkout, play the same local clip at the same preview quality for 30 seconds in each mode. Set `ROSEMARY_BIN` if the build is outside the standard work directory.
+
+```sh
+./scripts/test-playback.sh baseline
+./scripts/test-playback.sh hardware
+```
+
+The script sets session-only variables (`baseline` sets `ROSEMARY_VT_DECODE=0`, `hardware` sets `ROSEMARY_VT_DECODE=1`). Both runs enable `ROSEMARY_VT_STATS=1` and `ROSEMARY_METAL_STATS=1`. Look for `decoder=nvdec` or `decoder=vaapi`, nonzero `decoded` counts, `hit` vs `miss` counts on the CoreVideo Metal texture pool, and per-layer Metal FPS (`rosemary: Metal: layers ...`). For exports routed through VideoToolbox, look for a real `encoder=Nvenc size=2560x1440` session, nonzero `encode` counts and `exit_ok=true reader_ok=true missing=0` at completion.
+
+### Check a 2K H.264 export
+
+Use `./scripts/check-export.py` to decode and validate an exported MP4/MOV file (codec, resolution, frame count, audio stream, and detection of corrupted near-zero YUV green frames):
+
+```sh
+./scripts/check-export.py "/path/to/export.mp4"
+```
+
+## What's new in 0.3.0
+
+- **Hardware-accelerated H.264 playback (`VTDecompressionSession`)**: Enabled by default with NVDEC → VA-API → automatic software fallback (`ROSEMARY_VT_DECODE=0` or `ROSEMARY_VT_SOFTWARE=1` to opt out), shared per-process CUDA/VA-API device contexts (~0.08 ms session open/close vs ~140 ms), and `kCFAllocatorNull` borrowed-packet support in `CoreMedia`.
+- **Reliable 2K60 H.264 NVENC export (~115–120 fps, zero green frames)**: Implemented `AVAssetWriter` / `AVAssetWriterInput` / `AVAssetWriterInputPixelBufferAdaptor`, `MetalPerformanceShaders` (`MPSImageBilinearScale`, `MPSImageLanczosScale`, `MPSImageGaussianBlur`), audio `CoreMedia` buffer helpers, and a fused AVX2 BT.709 BGRA→YUV420p converter (bit-identical to scalar). Eliminates CapCut 9.9's silent fallback to corrupted green software HEVC exports.
+- **Major playback & editor fluidity overhaul**:
+  - Fixed multi-threaded offscreen `NSOpenGLContext` `HANDOFF` stalls (`108` stalls of 57–2,000 ms → `2` one-time 20 ms handoffs) by releasing contended primary contexts immediately on `clearCurrentContext` and capping offscreen EGL handoffs to 20 ms.
+  - CoreVideo `CVPixelBufferPool` now recycles uniquely-owned Metal textures (FIFO queue with refcount guard) and tracks `rosemaryGpuWriteGeneration` on `RosemaryMTLTexture` to skip redundant GPU→CPU readbacks on read-only sampled textures.
+  - Added per-layer Metal presentation stats (`ROSEMARY_METAL_STATS=1`) and `ROSEMARY_VT_STATS=1` diagnostics.
+- **Audio effects & speed/pitch crash fixes**:
+  - Implemented 24 missing `Accelerate` symbols (`vDSP_biquadm*`, double-precision FFTs `vDSP_fft_*D`, `vDSP_vclr*`, `vDSP_vspdp`, `vForce` `vvexpf`/`vvsqrt`, and 5 `vImageConvert_Planar*` conversions), fixing `libsamicore.dylib` `SIGSEGV` crashes on projects with audio filters/EQ.
+  - Fixed Darwin x86_64 `<fenv.h>` Mach-O double-underscore data exports (`__FE_DFL_ENV`, `__FE_DFL_DISABLE_SSE_DENORMS_ENV`) and null guards, fixing `PitchTempoAdjuster` (speed/pitch adjustment) `SIGSEGV` crashes.
+- **Launcher disk hygiene**: Automatically cleans orphan `*.dmg` / `*.dmg.part` files in `~/.cache/cutmary/` and abandoned `staging/` / `CapCut.app.old` installer leftovers on startup and after install.
+
 ## What's new in 0.2.0
 
 - **Native fractional HiDPI rendering**: Crisp native-resolution rendering on fractional Wayland scales (e.g. 2560×1440 at 1.25×) with automatic Metal layer `contentsScale` synchronization (`ROSEMARY_NO_FRACTIONAL_HIDPI=1` to opt out).
@@ -55,7 +89,7 @@ The build writes `dist/Cutmary-<version>-x86_64.AppImage`. Set `SEVENZZ_BIN` if 
 
 ## Current status
 
-Verified on CachyOS x86_64 with KDE Plasma Wayland at 2560×1440 and 1.25× scale, using an NVIDIA GeForce RTX 5060 Ti (CapCut 9.8.0.4799 on 30 November 2026 and CapCut 9.9.0.4841 on 2–3 December 2026).
+Verified on CachyOS x86_64 with KDE Plasma Wayland at 2560×1440 and 1.25× scale, using an NVIDIA GeForce RTX 5060 Ti (CapCut 9.9.0.4841 on 31 December 2026).
 
 | Workflow | Result on this system |
 | --- | --- |
